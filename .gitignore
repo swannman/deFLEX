@@ -8,3 +8,7 @@ __pycache__/
 
 # viewer-map geocoding cache
 geocache.json
+
+# session tooling caches
+.claude/
+.playwright-mcp/

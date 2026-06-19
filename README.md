@@ -36,6 +36,16 @@ recovering pages multimon dissolves into noise. The full comparison is in
 deFLEX is not `multimon-ng`-derived: it was built from the TIA-1500 protocol
 tables, using `gr-pager` only as a protocol reference (not linked).
 
+## Also here: a P25 decoder (in progress)
+
+The same from-scratch, beat-the-incumbent approach, pointed at a **P25 Phase-1 C4FM
+trunking control channel** — `p25_decoder.py`. The incumbent here is **op25**, which
+couldn't decode our target at all; this does. It measures the SDR's exact oscillator
+offset against the (GPS-locked) signal, tracks the drift, acquires frame sync by
+matched-filter correlation, strips P25 status symbols on the absolute grid, and recovers
+the NAC — validated against the documented value. Full writeup, including how it ruled
+out every wrong theory: **[`docs/p25.md`](docs/p25.md)**.
+
 ## Layout
 
 The **executables** live at the root; the importable **libraries** live in
@@ -52,6 +62,10 @@ pocsag_batch.py     POCSAG batch decoder (CLI)
 
 start_receiver.py   multi-channel receiver: one SDR -> channelize -> a decoder per carrier
                     (--flex / --pocsag lists; a shared freq gets both)
+
+p25_decoder.py      P25 Phase-1 C4FM control-channel decoder (UHD/B210); see docs/p25.md
+p25_diag_*.py       P25/B210 bring-up diagnostics (sweep, gain_snr, chain, offset,
+                    ccscan, phasenoise) — the quantitative case behind the decoder
 
 core/               importable library modules
   paging_core.py      shared core: BCH(31,21) + Chase soft-decode + english_score gate
@@ -98,6 +112,9 @@ python3 pocsag_receiver.py --live --freq 152.0075
 - **[`docs/receiver.md`](docs/receiver.md)** — the live SDR receiver: the
   overlapped-batch streaming model, the per-carrier multiprocessing design, the
   configuration parameters, and how to run it.
+- **[`docs/p25.md`](docs/p25.md)** — the P25 C4FM control-channel decoder: the decode
+  chain, the oscillator-offset root cause that stops op25, the drift tracking and
+  absolute-grid status-symbol handling, the NAC validation, and the bring-up diagnostics.
 - **[`viewer/README.md`](viewer/README.md)** — the web text viewer that renders the
   decoded feed.
 - **[`viewer-map/README.md`](viewer-map/README.md)** — the live incident map:

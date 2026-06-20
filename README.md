@@ -63,9 +63,13 @@ pocsag_batch.py     POCSAG batch decoder (CLI)
 start_receiver.py   multi-channel receiver: one SDR -> channelize -> a decoder per carrier
                     (--flex / --pocsag lists; a shared freq gets both)
 
-p25_decoder.py      P25 Phase-1 C4FM control-channel decoder (UHD/B210); see docs/p25.md
+p25_core.py         P25 C4FM control-channel decode core (importable): BCH NID FEC,
+                    soft-decision 1/2-trellis Viterbi + CRC-16 TSBK, MRC diversity
+p25_decoder.py      one-shot P25 decode of a single B210 capture (uses p25_core)
+p25_receiver.py     continuous live receiver: streams the SDR, prints talkgroup grants
+                    as they happen (--diversity for 2-channel MRC); see docs/p25.md
 p25_diag_*.py       P25/B210 bring-up diagnostics (sweep, gain_snr, chain, offset,
-                    ccscan, phasenoise) — the quantitative case behind the decoder
+                    ccscan, phasenoise, diversity) — the quantitative case behind the decoder
 
 core/               importable library modules
   paging_core.py      shared core: BCH(31,21) + Chase soft-decode + english_score gate

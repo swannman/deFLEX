@@ -67,7 +67,9 @@ print()
 for tg,vf in vfreqs[::-1][:5]:                            # scan the most recent granted channels
     yv,fsv=ddc(vf, 48000.0, 14000.0); env=np.abs(yv)
     snr=10*np.log10(np.percentile(env,95)**2/(np.percentile(env,20)**2+1e-20))
-    peak,info=dqpsk_sync(yv,fsv); npk=len(info[2]) if info else 0
-    print("TG %-6d @ %.5f MHz: span %.1f dB; sync corr peak %.2f, %d>0.75%s"%(
-        tg,vf/1e6,snr,peak,npk,"  ✅ PHASE-2 SYNC ACQUIRED" if npk>=2 else ""))
+    peak,info=dqpsk_sync(yv,fsv); pk=info[2] if info else np.array([])
+    sp=np.diff(pk); period=int(np.bincount(sp[(sp>50)&(sp<400)]).argmax()) if np.any((sp>50)&(sp<400)) else 0
+    print("TG %-6d @ %.5f MHz: span %.1f dB; sync corr peak %.2f, %d peaks, burst period %d dibits%s"%(
+        tg,vf/1e6,snr,peak,len(pk),period,
+        "  ✅ FRAMED (180-dibit burst)" if abs(period-180)<=2 else ("  ✅ SYNC" if len(pk)>=2 else "")))
 print("\n(soft sync corr: 1.0 = perfect match; >=2 peaks>0.75 = Phase-2 acquisition.)")

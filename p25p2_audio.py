@@ -23,7 +23,7 @@ def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):
     vslot=0 if vc[0]>=vc[1] else 1
     subs=[]
     for n in range(nmin,nmax+1):
-        q=q0+n*180; t=q/fs
+        q=q0+n*180; t=q/6000.0   # dphi is at the 6000 sym/s symbol rate, not fs
         if q<0 or q+180>len(dphi): continue
         if tlo is not None and not (tlo<=t<thi): continue
         pos=(pos0+n)%12

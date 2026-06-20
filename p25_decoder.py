@@ -223,59 +223,114 @@ def _crc16(buf):                                          # op25: returns 0 over
             bit=(byte>>(7-j))&1; crc=((crc<<1)|bit)&0x1ffff
             if crc&0x10000: crc=(crc&0xffff)^poly
     return (crc^0xffff)&0xffff
-def _trellis(bits,start):                                 # 196-bit block -> 12 bytes, or None on error
-    buf=[0]*12; state=0
-    for b in range(0,196,4):
-        cw=(bits[start+_DEINT[b]]<<3)|(bits[start+_DEINT[b+1]]<<2)|(bits[start+_DEINT[b+2]]<<1)|bits[start+_DEINT[b+3]]
-        hd=[bin(cw^_NEXT[state][j]).count("1") for j in range(4)]
-        mn=min(hd)
-        if hd.count(mn)>1: return None                    # ambiguous -> decode error
-        state=hd.index(mn); d=b>>2
-        if d<48: buf[d>>2]|=state<<(6-((d%4)*2))
+_NEG=-1e9
+def trellis_soft(soft,start):                             # SOFT-decision Viterbi -> 12 bytes
+    pm=[0.0,_NEG,_NEG,_NEG]; tb=[[0]*4 for _ in range(49)] # encoder starts in state 0
+    for s in range(49):
+        d0=start+_DEINT[4*s]; d1=start+_DEINT[4*s+1]; d2=start+_DEINT[4*s+2]; d3=start+_DEINT[4*s+3]
+        npm=[_NEG]*4
+        for st in range(4):
+            if pm[st]<=_NEG/2: continue
+            for j in range(4):
+                cw=_NEXT[st][j]
+                br=(soft[d0]*(1-2*((cw>>3)&1))+soft[d1]*(1-2*((cw>>2)&1))
+                   +soft[d2]*(1-2*((cw>>1)&1))+soft[d3]*(1-2*(cw&1)))  # correlate soft bits w/ branch
+                v=pm[st]+br
+                if v>npm[j]: npm[j]=v; tb[s][j]=st
+        pm=npm
+    seq=[0]*49; seq[48]=max(range(4),key=lambda q:pm[q])
+    for s in range(48,0,-1): seq[s-1]=tb[s][seq[s]]
+    buf=[0]*12
+    for d in range(48): buf[d>>2]|=seq[d]<<(6-((d%4)*2))
     return buf
-def frame_bits(s0,nsym,C):                                # status-removed bit stream from a frame's sync
-    n0=int(round(s0/sps)); v=syms_from(s0,nsym); sc=3/(np.percentile(np.abs(v),85)+1e-9)
-    bits=[]
-    for p,x in enumerate(v*sc):
-        if (n0+p)%36==C: continue                         # absolute status grid (== frame-relative: 864=24*36)
-        bits+=list(DI[hard(x)])
-    return bits
+# ---- KNOWN PLAINTEXT: the NID is identical in every control frame (NAC 0x3A5 + DUID TSBK) ----
+# Re-encode it -> the exact transmitted NID symbols -> a 55-symbol known pilot (sync + NID) used
+# for a per-frame PILOT-AIDED EQUALIZER and a known-answer quality gate (decision-aided demod).
+def _enc(info):
+    msg=info<<_DG; x=msg
+    while x and x.bit_length()-1>=_DG: x^=_G<<((x.bit_length()-1)-_DG)
+    return msg|x
+_KNOWN=_enc((0x3A5<<4)|0x7)                               # 63-bit BCH codeword
+_DIINV={(0,1):3.0,(0,0):1.0,(1,0):-1.0,(1,1):-3.0}
+NID_SYMS=[_DIINV[((_KNOWN>>(62-2*k))&1,(_KNOWN>>(61-2*k))&1)] for k in range(31)]  # first 31 NID symbols
+PILOT=list(SYNC.astype(float))+NID_SYMS                  # 55 known info symbols (sync + NID)
+EQT=7; EQC=3
+def frame_eq_soft(s0,C):                                  # pilot-aided equalize -> (soft bits, NID symbol-err)
+    n0=int(round(s0/sps)); vv=syms_from(s0,NSYM)
+    sc=3/(np.percentile(np.abs(vv[:140]),85)+1e-9); vv=vv*sc
+    exp={}; ii=0                                          # transmitted pos -> (expected sym, info idx)
+    for t in range(NSYM):
+        if (n0+t)%36==C: continue
+        if ii<len(PILOT): exp[t]=(PILOT[ii],ii)
+        ii+=1
+    rows=[]; tg=[]
+    for t,(e,_ii) in exp.items():
+        if EQC<=t<len(vv)-EQC: rows.append(list(vv[t-EQC:t+EQC+1])+[1.0]); tg.append(e)
+    if len(rows)<12: return None,1.0
+    A=np.array(rows); w,*_=np.linalg.lstsq(A.T@A+1e-2*np.eye(EQT+1),A.T@np.array(tg),rcond=None)
+    eq=vv.copy()
+    for t in range(EQC,len(vv)-EQC): eq[t]=np.dot(list(vv[t-EQC:t+EQC+1])+[1.0],w)
+    nerr=sum(1 for t,(e,ii) in exp.items() if ii>=24 and hard(eq[t])!=e)
+    ntot=sum(1 for _,(e,ii) in exp.items() if ii>=24)
+    soft=[]
+    for t in range(NSYM):
+        if (n0+t)%36==C: continue
+        x=eq[t]; soft.append(float(x)); soft.append(float(2.0-abs(x)))
+    return soft, nerr/max(ntot,1)
 
-IDEN={}; grants=[]; tsbk_ok=0; tsbk_try=0
+OPN={0x00:"GRP_V_GRANT",0x02:"GRP_V_GRANT_UPD",0x03:"GRP_V_GRANT_UPD_EXP",0x04:"UU_V_GRANT",
+     0x06:"UU_V_GRANT_UPD",0x16:"SNDCP_GRANT",0x27:"DENY_RSP",0x28:"GRP_AFF_RSP",0x29:"SCCB_EXP",
+     0x2C:"U_REG_RSP",0x2F:"U_DEREG_ACK",0x34:"IDEN_UP_VU",0x39:"SCCB",0x3A:"RFSS_STS",
+     0x3B:"NET_STS",0x3C:"ADJ_STS",0x3D:"IDEN_UP"}
+IDEN={}; grants=[]; opcount={}; sysinfo={}; tsbk_ok=0; tsbk_try=0; ngate=0
 NSYM=24+32+3*98+16
 for s0,_ in valid:
     if s0+NSYM*sps>=len(f)-2: continue
-    bits=frame_bits(s0,NSYM,C)
-    for i in range(3):
+    soft,nid_err=frame_eq_soft(s0,C)                      # pilot-aided equalize
+    if soft is None or nid_err>0.45: continue            # drop only garbage frames; let CRC judge the rest
+    ngate+=1
+    for i in range(3):                                    # try each block position (CRC rejects garbage)
         st=112+i*196
-        if st+196>len(bits): break
-        tsbk_try+=1; blk=_trellis(bits,st)
-        if blk is None or _crc16(blk)!=0: break
-        tsbk_ok+=1; lb=blk[0]>>7; op=blk[0]&0x3f
+        if st+196>len(soft): break
+        tsbk_try+=1; blk=trellis_soft(soft,st)
+        if _crc16(blk)!=0: continue
+        tsbk_ok+=1; op=blk[0]&0x3f; opcount[op]=opcount.get(op,0)+1
         A=int.from_bytes(bytes(blk[2:10]),"big")
-        if op==0x3d:                                      # IDEN_UPDATE (channel<->frequency map)
+        if op==0x3d:                                      # IDEN_UPDATE: channel<->frequency map
             IDEN[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF) # (base[5Hz], spacing[125Hz])
+        elif op==0x3b:                                    # NET_STS_BCST: WACN + SYSID
+            sysinfo["WACN"]=(A>>36)&0xFFFFF; sysinfo["SYSID"]=(A>>24)&0xFFF
+        elif op==0x3a:                                    # RFSS_STS_BCST: RFSS + site
+            sysinfo["RFSS"]=blk[3]; sysinfo["SITE"]=blk[4]
         elif op==0x00:                                    # GRP_V_CH_GRANT
-            grants.append((op,blk[3]>>4,((blk[3]&0xf)<<8)|blk[4],(blk[5]<<8)|blk[6],(blk[7]<<16)|(blk[8]<<8)|blk[9]))
+            grants.append((blk[3]>>4,((blk[3]&0xf)<<8)|blk[4],(blk[5]<<8)|blk[6],(blk[7]<<16)|(blk[8]<<8)|blk[9]))
         elif op==0x02:                                    # GRP_V_CH_GRANT_UPDATE (two channel/group pairs)
             for o in (2,6):
                 tg=(blk[o+2]<<8)|blk[o+3]
-                if tg: grants.append((op,blk[o]>>4,((blk[o]&0xf)<<8)|blk[o+1],tg,None))
-        if lb: break
+                if tg: grants.append((blk[o]>>4,((blk[o]&0xf)<<8)|blk[o+1],tg,0))
 def chan_freq(iden,chan):
     if iden not in IDEN: return None
     base,spac=IDEN[iden]; return (base*5+chan*spac*125)/1e6
-print("\nTSBK (1/2-trellis + CRC-16): %d/%d blocks CRC-valid — %d channel grants, %d iden-updates"
-      % (tsbk_ok,tsbk_try,len(grants),len(IDEN)))
+print("\nTSBK (pilot-equalized soft Viterbi + CRC-16): %d frames passed NID-pilot gate; %d/%d blocks CRC-VALID"
+      % (ngate,tsbk_ok,tsbk_try))
+if opcount:
+    print("  opcodes decoded: %s" % {("0x%02X/%s"%(o,OPN.get(o,"?"))):n for o,n in sorted(opcount.items(),key=lambda kv:-kv[1])})
+if sysinfo:
+    w=sysinfo.get("WACN"); s=sysinfo.get("SYSID")
+    val=" ✅ matches PSERN (WACN BEE00 / SYSID 3AB)" if w==0xBEE00 and s==0x3AB else ""
+    print("  system: WACN=0x%s SYSID=0x%s RFSS=%s SITE=%s%s" %
+          (("%05X"%w if w is not None else "?"),("%03X"%s if s is not None else "?"),
+           sysinfo.get("RFSS","?"),sysinfo.get("SITE","?"),val))
+if IDEN:
+    print("  iden->freq table: %s" % {i:"base %.4f MHz, %dHz sp"%(b*5/1e6,sp*125) for i,(b,sp) in IDEN.items()})
 if grants:
     seen={}
-    for _,iden,chan,tg,_src in grants: seen.setdefault(tg,[0,iden,chan]); seen[tg][0]+=1
-    print("  LIVE TALKGROUPS GRANTED:")
+    for iden,chan,tg,_ in grants: seen.setdefault(tg,[0,iden,chan]); seen[tg][0]+=1
+    print("  🎙  LIVE TALKGROUPS GRANTED:")
     for tg in sorted(seen,key=lambda t:-seen[t][0]):
         n,iden,chan=seen[tg]; fr=chan_freq(iden,chan)
-        print("    TG %-6d  x%-2d  %s" % (tg,n,("voice ch %.5f MHz"%fr) if fr else "(freq pending iden-update)"))
+        print("    TG %-6d  x%-2d  %s" % (tg,n,("voice ch %.5f MHz"%fr) if fr else "(freq: need iden-update)"))
 elif tsbk_ok:
-    print("  valid TSBKs decoded but no voice grants in this window (idle/registration traffic)")
+    print("  → decoding live control content; no voice grant in this %ds window (grants need someone keyed up)" % int(SECS))
 else:
-    print("  no CRC-valid TSBKs this capture — marginal SNR on the data symbols; grants are")
-    print("  intermittent, so a longer/cleaner capture (or better 800 MHz antenna) raises yield.")
+    print("  → no CRC-valid TSBKs this capture (marginal SNR); retry / longer capture / better antenna")

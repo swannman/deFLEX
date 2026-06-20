@@ -24,10 +24,17 @@ def vsnr(y, fs=48000.0):
     P=np.abs(Y)**2
     return float(P[np.abs(f)<4000].mean()/(P[(np.abs(f)>9000)&(np.abs(f)<20000)].mean()+1e-30))
 
+def _nsync(y, fs=48000.0):
+    foff=O.est_foff(y,fs); return len(O.demod(y,fs,foff)[2])
+
 def mrc(ys, fs=48000.0, win=4800):
-    """SNR-weighted, per-window co-phased maximal-ratio combine of the antenna voice basebands."""
-    w=[vsnr(y,fs) for y in ys]
-    order=np.argsort(w)[::-1]; ys=[ys[i] for i in order]; w=[w[i] for i in order]   # ref = best SNR
+    """Symbol-quality-weighted, per-window co-phased maximal-ratio combine. Weighting by sync count
+    (decode quality) beats spectral SNR here: antennas can have equal spectral SNR but very different
+    symbol quality (in-band distortion/RFI the spectrum doesn't show), and the better one should
+    dominate. The reference (co-phase target) is the best-quality antenna; weights are sync-count^2."""
+    q=[_nsync(y,fs) for y in ys]
+    w=[max(qq,1)**2 for qq in q]
+    order=np.argsort(w)[::-1]; ys=[ys[i] for i in order]; w=[w[i] for i in order]
     y0=ys[0]; out=np.array(y0,dtype=np.complex64)*w[0]
     for c in range(1,len(ys)):
         b=ys[c]; y=np.empty_like(y0)

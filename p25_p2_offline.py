@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# Offline P25 Phase-2 voice decoder harness — iterate the ISCH/voice/AMBE chain against a saved
+# .cfile (from p25_capture_voice.py) at full speed, no SDR. Currently: demod -> frame-sync ->
+# ISCH decode -> TDMA superframe tracking. Next: voice-burst (4V/2V) extraction -> AMBE -> Whisper.
+#   python3 p25_p2_offline.py p25_voice_TG213_851.1875MHz.cfile
+import sys, re, numpy as np
+from scipy.signal import firwin
+
+# --- P25 Phase-2 constants ---
+SYNC_MAGIC=0x575D57F7FF
+DPHI=np.array([np.pi/4,3*np.pi/4,-np.pi/4,-3*np.pi/4])    # dibit value -> pi/4-DQPSK phase change
+_SY=[(SYNC_MAGIC>>(2*(19-i)))&3 for i in range(20)]; _E=np.exp(1j*DPHI[_SY])
+# 128-entry ISCH (40,9,16) codeword map, loaded from p25_diag_phase2.py to avoid duplication
+import os; _here=os.path.dirname(os.path.abspath(__file__))
+ISCH_MAP=eval(re.search(r"ISCH_MAP=(\{.*?\})\n",open(os.path.join(_here,"p25_diag_phase2.py")).read()).group(1))
+_IK=np.array(list(ISCH_MAP),dtype=np.uint64); _IV=np.array(list(ISCH_MAP.values()))
+EXPECTED_SYNC=[0,1,-2,-2,4,5,-2,-2,8,9,-2,-2]            # superframe pos -> I-ISCH checkval (-2 = S-ISCH/sync)
+WHICH_SLOT=[0,1,0,1,0,1,0,1,0,1,1,0]                     # superframe pos -> physical slot
+
+def isch_lookup(cw):
+    if cw in ISCH_MAP: return ISCH_MAP[cw]
+    hd=np.array([bin(int(cw^k)).count("1") for k in _IK]); j=int(np.argmin(hd))
+    return int(_IV[j]) if hd[j]<=7 else -1
+def _rrc(b,sps,sp):
+    nn=np.arange(-sp*sps/2,sp*sps/2+1); x=nn/sps
+    h=(np.sin(np.pi*x*(1-b))+4*b*x*np.cos(np.pi*x*(1+b)))/(np.pi*x*(1-(4*b*x)**2)+1e-12)
+    h[np.abs(x)<1e-8]=1-b+4*b/np.pi; return h/np.sqrt(np.sum(h**2))
+def slice_dibits(dphi): return np.argmin(np.abs(((dphi[:,None]-DPHI[None,:]+np.pi)%(2*np.pi))-np.pi),axis=1)
+
+def demod(y, fs=48000.0):
+    """H-DQPSK demod -> (dphi array, complex sync-correlation, sync peak positions)."""
+    sps=fs/6000.0; spsr=int(round(sps)); yf=np.convolve(y,_rrc(0.2,sps,8),"same")
+    best=None
+    for ph in range(spsr):
+        sym=yf[ph::spsr]; d=sym[1:]*np.conj(sym[:-1]); u=d/(np.abs(d)+1e-12)
+        cc=np.convolve(u,np.conj(_E[::-1]),"valid")/len(_E); mag=np.abs(cc)
+        if best is None or np.max(mag)>best[0]: best=(float(np.max(mag)),np.angle(d),cc,mag)
+    _,dphi,cc,mag=best
+    return dphi,cc,np.where(mag>0.85)[0],mag
+
+def codeword20(dphi, cc, pos):
+    """Derotate by the local carrier offset and hard-decode the 20-dibit ISCH/sync field at pos."""
+    th=np.angle(cc[min(pos,len(cc)-1)])
+    d=slice_dibits(dphi[pos:pos+20]-th); cw=0
+    for v in d: cw=(cw<<2)|int(v)
+    return cw
+
+def main(path):
+    y=np.fromfile(path, dtype=np.complex64); fs=48000.0
+    dphi,cc,pk,mag=demod(y,fs)
+    print("%s: %.1f s, sync corr peak %.2f, %d S-ISCH syncs"%(path,len(y)/fs,mag.max(),len(pk)))
+    # decode ISCH at every 180-dibit burst boundary; the fixed-sync bursts are S-ISCH, the rest I-ISCH
+    pos_seen=set(); bursts=[]
+    for p in pk:
+        for k in range(-6,7):
+            pos=p+k*180
+            if 0<=pos<=len(dphi)-20 and pos not in pos_seen:
+                pos_seen.add(pos); bursts.append(pos)
+    bursts.sort()
+    sframe=[]
+    for pos in bursts:
+        cw=codeword20(dphi,cc,pos)
+        if (cw ^ SYNC_MAGIC).bit_count()<=3: sframe.append((pos,-2,"S-ISCH"))   # the sync
+        else:
+            rc=isch_lookup(np.uint64(cw))
+            if rc>=0:
+                cv=((rc>>3)&3)*4+((rc>>5)&3)
+                if cv<=11: sframe.append((pos,cv,"slot%d"%WHICH_SLOT[cv]))
+    cvs=[c for _,c,_ in sframe if c>=0]
+    import collections
+    print("decoded bursts: %d (%d S-ISCH sync, %d I-ISCH)"%(len(sframe),sum(1 for _,c,_ in sframe if c==-2),len(cvs)))
+    print("  superframe positions seen:", dict(sorted(collections.Counter(cvs).items())))
+    print("  (expected I-ISCH positions: 0,1,4,5,8,9) =>", "✅ superframe framing valid"
+          if cvs and set(cvs)<=set(EXPECTED_SYNC) else "check")
+    return sframe
+
+if __name__=="__main__":
+    main(sys.argv[1] if len(sys.argv)>1 else "p25_voice_TG213_851.1875MHz.cfile")

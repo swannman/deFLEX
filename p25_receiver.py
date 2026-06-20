@@ -1,68 +1,91 @@
 #!/usr/bin/env python3
-# p25_receiver.py — continuous P25 control-channel receiver for the B210. Streams the SDR in
-# chunks, decodes each via p25_core, and prints live talkgroup GRANTS (deduped) as they happen,
-# accumulating the IDEN_UP channel->frequency table so TGIDs resolve to voice frequencies. This
-# is the path to the goal: watch the control channel, follow grants. Ctrl-C to stop.
-#   python3 p25_receiver.py                      # PSERN Core CC, single antenna
-#   python3 p25_receiver.py --diversity          # 2-channel spatial MRC (needs 2nd antenna)
-#   python3 p25_receiver.py --minutes 10 --chunk 4
-import os, sys, time, argparse
+# p25_receiver.py — REAL-TIME continuous P25 control-channel receiver for the B210.
+# A reader THREAD streams the SDR continuously (UHD rx_streamer) into a drop-oldest queue so the
+# SDR is never blocked by decoding; the main loop feeds a p25_core.P25Stream that decodes
+# overlapped windows and prints talkgroup GRANTS live as keyups happen, accumulating the IDEN_UP
+# channel->frequency table. No capture-then-process gaps. Ctrl-C to stop.
+#   python3 p25_receiver.py                 # PSERN Core CC, real-time
+#   python3 p25_receiver.py --minutes 10
+import os, sys, time, argparse, threading, queue
 import numpy as np, uhd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import p25_core as P
 
 def main():
-    ap=argparse.ArgumentParser(description="continuous P25 control-channel receiver")
-    ap.add_argument("--freq",type=float,default=854.28750e6, help="control channel Hz (default PSERN Core)")
+    ap=argparse.ArgumentParser(description="real-time P25 control-channel receiver")
+    ap.add_argument("--freq",type=float,default=854.28750e6, help="control channel Hz (PSERN Core)")
     ap.add_argument("--gain",type=float,default=22)
-    ap.add_argument("--chunk",type=float,default=4.0, help="seconds of IQ per decode pass")
+    ap.add_argument("--rate",type=float,default=1.2e6)
     ap.add_argument("--minutes",type=float,default=0, help="run time; 0 = until Ctrl-C")
-    ap.add_argument("--diversity",action="store_true", help="2-channel spatial MRC")
-    ap.add_argument("--ant2",default="RX2", help="2nd RX antenna port for diversity")
-    ap.add_argument("--dedup",type=float,default=15.0, help="seconds to suppress a repeated TG/channel grant")
+    ap.add_argument("--dedup",type=float,default=15.0)
     a=ap.parse_args()
-    rate=2.4e6; shift=0.30e6; cen=a.freq-shift
-    usrp=uhd.usrp.MultiUSRP("type=b200"); chans=[0,1] if a.diversity else [0]
-    usrp.set_rx_antenna("RX2",0); usrp.set_rx_gain(a.gain,0)
-    if a.diversity: usrp.set_rx_antenna(a.ant2,1); usrp.set_rx_gain(a.gain,1)
+    rate=a.rate; shift=0.30e6; cen=a.freq-shift
+    usrp=uhd.usrp.MultiUSRP("type=b200")
+    usrp.set_rx_antenna("RX2",0); usrp.set_rx_rate(rate,0)
+    try: usrp.set_rx_freq(uhd.types.TuneRequest(cen),0)
+    except AttributeError: usrp.set_rx_freq(uhd.libpyuhd.types.tune_request(cen),0)
+    usrp.set_rx_gain(a.gain,0)
 
-    IDEN={}; SYS={}; last={}; t0=time.time()
-    n_chunk=tot_frames=tot_valid=tot_grants=0
-    print("# P25 live receiver @ %.5f MHz  gain %g  chunk %gs%s — Ctrl-C to stop"
-          % (a.freq/1e6,a.gain,a.chunk,"  [2-ch diversity]" if a.diversity else ""))
+    def on_grant(tg, fr, src, iden, chan):
+        where=("%.5f MHz"%fr) if fr else "ch %d-%d (freq pending IDEN_UP)"%(iden,chan)
+        print("%s  🎙  GRANT  TG %-6d  %s%s" % (time.strftime("%H:%M:%S"), tg, where,
+              ("  src %d"%src) if src else ""), flush=True)
+    stream=P.P25Stream(rate, fc=a.freq, shift=shift, on_grant=on_grant, dedup_s=a.dedup)
+
+    # reader thread: drain the SDR into a drop-oldest queue (decouples recv from decode latency)
+    q=queue.Queue(maxsize=80); stop=threading.Event(); ov=[0]; drop=[0]
+    def reader():
+        sa=uhd.usrp.StreamArgs("fc32","sc16"); sa.channels=[0]
+        rx=usrp.get_rx_stream(sa); md=uhd.types.RXMetadata()
+        nb=int(rate*0.05); buff=np.zeros((1,nb),dtype=np.complex64)
+        cmd=uhd.types.StreamCMD(uhd.types.StreamMode.start_cont); cmd.stream_now=True
+        rx.issue_stream_cmd(cmd)
+        while not stop.is_set():
+            n=rx.recv(buff, md, 1.0)
+            if md.error_code==uhd.types.RXMetadataErrorCode.overflow: ov[0]+=1; continue
+            if n==0 or md.error_code!=uhd.types.RXMetadataErrorCode.none: continue
+            try: q.put_nowait(buff[0,:n].copy())
+            except queue.Full:
+                try: q.get_nowait(); drop[0]+=1
+                except queue.Empty: pass
+                try: q.put_nowait(buff[0,:n].copy())
+                except queue.Full: pass
+        rx.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
+    th=threading.Thread(target=reader,daemon=True); th.start()
+    print("# P25 REAL-TIME receiver @ %.5f MHz  gain %g  %.2f MS/s — Ctrl-C to stop"
+          % (a.freq/1e6,a.gain,rate/1e6), flush=True)
+
+    t0=time.time(); last=t0
     try:
         while a.minutes==0 or (time.time()-t0)<a.minutes*60:
-            data=np.asarray(usrp.recv_num_samps(int(rate*a.chunk),cen,rate,chans,a.gain))
-            if data.ndim==1: data=data[None,:]
-            y,div=P.to_baseband(data,rate,shift,diversity=a.diversity)
-            r=P.process(y,rate,fc=a.freq)
-            n_chunk+=1; tot_frames+=r["n_frames"]; tot_valid+=r["n_bch_valid"]
-            for k,v in r["iden"].items(): IDEN[k]=v
-            SYS.update(r["sysinfo"])
-            line="%s  acq %.2f  frames %2d  NID✓ %2d (err %.1f)  TSBK %d" % (
-                time.strftime("%H:%M:%S"), r["max_corr"], r["n_frames"], r["n_bch_valid"],
-                r["mean_bch_err"], r["n_tsbk"])
-            if div: line+="  [div %.0f/%.0f dB]" % (10*np.log10(div["snr0"]),10*np.log10(div["snr1"]))
-            if r["nac"] is not None and r["nac"]!=P.PSERN_NAC: line+="  NAC 0x%03X?"%r["nac"]
-            print(line, flush=True)
-            for iden,chan,tg,src in r["grants"]:
-                key=(tg,chan); now=time.time()
-                if key in last and now-last[key]<a.dedup: last[key]=now; continue
-                last[key]=now; tot_grants+=1
-                fr=P.chan_freq(IDEN,iden,chan)
-                where=("%.5f MHz"%fr) if fr else "ch %d-%d (freq pending IDEN_UP)"%(iden,chan)
-                print("   🎙  GRANT  TG %-6d  %s%s" % (tg, where, ("  src %d"%src) if src else ""), flush=True)
+            try: chunk=q.get(timeout=0.5)
+            except queue.Empty: continue
+            chunks=[chunk]
+            while True:
+                try: chunks.append(q.get_nowait())
+                except queue.Empty: break
+            stream.feed(np.concatenate(chunks))
+            now=time.time()
+            if now-last>=8:
+                last=now; r=stream.last_window; s=stream.stats
+                lk="lock@%s"%stream.status_phase if stream.status_phase is not None else "acq"
+                rt=s["windows"]*stream.adv/rate/max(now-t0,1e-9)
+                print("%s  [%s acq %.2f frames %d NID✓ %d err %.1f]  grants %d  iden %d  rt %.2fx  drop %d ov %d"
+                      % (time.strftime("%H:%M:%S"), lk, r.get("max_corr",0), r.get("n_frames",0),
+                         r.get("n_bch_valid",0), r.get("mean_bch_err",0), s["grants"], len(stream.iden),
+                         rt, drop[0], ov[0]), flush=True)
     except KeyboardInterrupt:
         print()
-    dt=time.time()-t0
-    print("# stopped: %d chunks / %.0fs — %d frames, %d NID-valid, %d unique grants"
-          % (n_chunk,dt,tot_frames,tot_valid,tot_grants))
-    if SYS:
-        w=SYS.get("WACN"); s=SYS.get("SYSID")
+    stop.set(); th.join(timeout=3)
+    dt=time.time()-t0; s=stream.stats
+    print("# stopped: %.0fs, %d windows — %d frames, %d NID-valid, %d grants; queue-drops %d, sdr-overflows %d"
+          % (dt,s["windows"],s["frames"],s["nid_valid"],s["grants"],drop[0],ov[0]))
+    if stream.sysinfo:
+        sy=stream.sysinfo; w=sy.get("WACN"); si=sy.get("SYSID")
         print("# system: WACN=%s SYSID=%s RFSS=%s SITE=%s" %
-              (("0x%05X"%w if w is not None else "?"),("0x%03X"%s if s is not None else "?"),
-               SYS.get("RFSS","?"),SYS.get("SITE","?")))
-    if IDEN:
-        print("# iden->freq: %s" % {i:"base %.4f MHz / %d Hz"%(b*5/1e6,sp*125) for i,(b,sp) in IDEN.items()})
+              (("0x%05X"%w if w is not None else "?"),("0x%03X"%si if si is not None else "?"),
+               sy.get("RFSS","?"),sy.get("SITE","?")))
+    if stream.iden:
+        print("# iden->freq: %s" % {i:"base %.4f MHz / %d Hz"%(b*5/1e6,sp*125) for i,(b,sp) in stream.iden.items()})
 
 if __name__=="__main__": main()

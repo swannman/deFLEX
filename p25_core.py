@@ -5,7 +5,7 @@
 # pilot equalization and time-diversity soft-combining. Used by p25_decoder.py (one-shot) and
 # p25_receiver.py (continuous). See docs/p25.md. Default target: PSERN Core CC (NAC 0x3A5).
 import numpy as np, itertools
-from scipy.signal import firwin, lfilter, welch
+from scipy.signal import firwin, lfilter, welch, upfirdn
 
 PSERN_NAC=0x3A5
 DUID={0x0:"HDU",0x3:"TDU",0x5:"LDU1",0x7:"TSBK",0xA:"LDU2",0xC:"PDU",0xF:"TDULC"}
@@ -63,6 +63,7 @@ SYNC=np.array([3,3,3,3,3,-3,3,3,-3,-3,3,3,-3,-3,-3,-3,3,-3,3,-3,-3,-3,-3,-3],flo
 DI={3:(0,1),1:(0,0),-1:(1,0),-3:(1,1)}; _DIINV={(0,1):3.0,(0,0):1.0,(1,0):-1.0,(1,1):-3.0}
 LV=np.array([-3.,-1,1,3])
 def hard(v): return LV[np.argmin(np.abs(LV-v))]
+def fast_hard(a): return np.clip(np.round((np.asarray(a)+3)/2)*2-3,-3,3)   # vectorized slice -> {-3,-1,1,3}
 _KNOWN=_enc((PSERN_NAC<<4)|0x7)                           # known control-frame NID codeword
 NID_SYMS=[_DIINV[((_KNOWN>>(62-2*k))&1,(_KNOWN>>(61-2*k))&1)] for k in range(31)]
 PILOT=list(SYNC.astype(float))+NID_SYMS                  # 55 known info symbols (sync + NID)
@@ -150,8 +151,12 @@ def to_baseband(data, rate, shift=0.30e6, diversity=False):
     return y, {"snr0":w0,"snr1":w1}
 
 # ===== full decode of one baseband chunk =====
-def process(y_bb, rate, fc=854.28750e6):
-    taps=firwin(801,7000/(rate/2)); y=lfilter(taps,1,y_bb); y=y[::50]; fs=rate/50; sps=fs/4800.0
+def process(y_bb, rate, fc=854.28750e6, status_phase=None, do_combine=True, combine_window=4):
+    # status_phase: lock the absolute status-grid phase (skip the 36-phase search) once known.
+    # do_combine: time-diversity soft-combine; combine_window caps it to consecutive frames (real-time).
+    dec=max(1,int(round(rate/48000.0))); taps=firwin(801,7000/(rate/2))
+    y=upfirdn(taps, y_bb, up=1, down=dec) if dec>1 else lfilter(taps,1,y_bb)  # polyphase: ~dec x faster
+    fs=rate/dec; sps=fs/4800.0
     disc=np.angle(y[1:]*np.conj(y[:-1]))*fs/(2*np.pi)
     off=np.median(disc[np.abs(disc)<4000]); disc=disc-off
     box=2001; ma=np.convolve(disc,np.ones(box)/box,"same"); disc=disc-ma
@@ -177,9 +182,9 @@ def process(y_bb, rate, fc=854.28750e6):
         return float(k)
     def fine_time(k):
         s0=subsample_start(k); best=(-1,s0)
-        for d in np.arange(-1.5,1.51,0.1):
+        for d in np.arange(-1.0,1.01,0.25):
             v=syms_from(s0+d,len(SYNC)); sc=3/(np.percentile(np.abs(v),85)+1e-9)
-            m=sum(hard(x)==SYNC[i] for i,x in enumerate(v*sc))
+            m=int(np.sum(fast_hard(v*sc)==SYNC))
             if m>best[0]: best=(m,s0+d)
         return best
     POST=60; NSYM=24+32+3*98+16
@@ -196,19 +201,37 @@ def process(y_bb, rate, fc=854.28750e6):
         u,c=np.unique(vmode,return_counts=True); mode=int(u[np.argmax(c)])
         out["locked"]=bool(len(peaks)>=12 and abs(mode-864)<=4)
     else: out["locked"]=False
-    def nid_cw(s0,C):
-        n0=int(round(s0/sps)); v=syms_from(s0,POST); sc=3/(np.percentile(np.abs(v),85)+1e-9); vv=v*sc
-        info=[vv[p] for p in range(POST) if (n0+p)%36!=C]; nid=info[24:56]; bits=[]
-        for x in nid: bits+=list(DI[hard(x)])
+    fvv=[]                                                # cache per-frame scaled symbols + abs index
+    for s0,_ in valid:
+        v=syms_from(s0,POST); fvv.append((int(round(s0/sps)), v*(3/(np.percentile(np.abs(v),85)+1e-9))))
+    _keep={}
+    def keep_for(n0,C):                                   # kept (non-status) positions; depends on n0%36,C
+        key=(n0%36,C)
+        if key not in _keep: _keep[key]=[p for p in range(POST) if (n0+p)%36!=C]
+        return _keep[key]
+    knownNID=np.array(NID_SYMS)
+    if status_phase is not None:
+        C=status_phase
+    elif fvv:                                             # find status phase cheaply via the KNOWN NID
+        bestC=(-1,0)
+        for Cc in range(36):
+            tot=0
+            for n0,vv in fvv:
+                kp=keep_for(n0,Cc)
+                if len(kp)>=56: tot+=int(np.sum(fast_hard(vv[kp[24:55]])==knownNID))
+            if tot>bestC[0]: bestC=(tot,Cc)
+        C=bestC[1]
+    else: C=0
+    def nid_cw_at(n0,vv):
+        kp=keep_for(n0,C)
+        if len(kp)<56: return 0
+        bits=[]
+        for x in vv[kp[24:56]]: bits+=DI[hard(x)]
         r=0
         for b in bits[:63]: r=(r<<1)|int(b)
         return r
-    bestC=(-1,0,None)
-    for C in range(36):
-        rr=[bch_decode(nid_cw(s0,C)) for s0,_ in valid]
-        nvv=sum(1 for _,d in rr if d<=11)
-        if nvv>bestC[0]: bestC=(nvv,C,rr)
-    nv,C,rr=bestC
+    rr=[bch_decode(nid_cw_at(n0,vv)) for n0,vv in fvv]
+    nv=sum(1 for _,d in rr if d<=11)
     nacs={}; duids={}; dists=[]
     for info,d in (rr or []):
         if d>11: continue
@@ -252,15 +275,61 @@ def process(y_bb, rate, fc=854.28750e6):
                 blk=trellis_soft(soft,st)
                 if crc16(blk)==0: uniq.setdefault(bytes(blk),blk)
     nsolo=len(uniq)
-    for a,b in itertools.combinations(range(len(fsoft)),2):
-        for i in range(2):
-            st=112+i*196
-            if st+196<=len(fsoft[a]) and st+196<=len(fsoft[b]):
-                comb=[fsoft[a][st+k]+fsoft[b][st+k] for k in range(196)]
-                blk=trellis_soft(comb,0)
-                if crc16(blk)==0: uniq.setdefault(bytes(blk),blk)
+    if do_combine:
+        pairs=([(a,b) for a in range(len(fsoft)) for b in range(a+1,min(a+1+combine_window,len(fsoft)))]
+               if combine_window else list(itertools.combinations(range(len(fsoft)),2)))
+        for a,b in pairs:
+            for i in range(2):
+                st=112+i*196
+                if st+196<=len(fsoft[a]) and st+196<=len(fsoft[b]):
+                    comb=[fsoft[a][st+k]+fsoft[b][st+k] for k in range(196)]
+                    blk=trellis_soft(comb,0)
+                    if crc16(blk)==0: uniq.setdefault(bytes(blk),blk)
     iden={}; grants=[]; opcount={}; sysinfo={}
     for blk in uniq.values(): parse_tsbk(blk,iden,grants,opcount,sysinfo)
     out.update({"sysinfo":sysinfo,"iden":iden,"grants":grants,"opcodes":opcount,
                 "n_tsbk":len(uniq),"n_solo":nsolo,"n_combine":len(uniq)-nsolo,"n_gated":len(fsoft)})
     return out
+
+
+class P25Stream:
+    """Stateful real-time P25 control-channel decoder (like FLEXStream/POCSAGStream).
+    feed() continuous complex baseband captured at tuner center (= fc - shift); it derotates
+    the control channel to DC with continuous phase, processes OVERLAPPED windows, and calls
+    on_grant(tg, freq|None, src, iden, chan) once per new talkgroup grant (deduped). Accumulates
+    the IDEN->frequency table + system info and locks the status-grid phase once acquired so each
+    window skips the 36-phase search (keeps it real-time)."""
+    def __init__(self, rate, fc=854.28750e6, shift=0.30e6, on_grant=None, on_window=None,
+                 window_s=1.5, advance_s=1.2, dedup_s=15.0):
+        self.rate=rate; self.fc=fc; self.shift=shift; self.on_grant=on_grant; self.on_window=on_window
+        self.win=int(rate*window_s); self.adv=int(rate*advance_s); self.dedup=dedup_s
+        self.buf=np.zeros(0,np.complex64); self.acc=0.0
+        self.iden={}; self.sysinfo={}; self.status_phase=None; self.last={}
+        self.stats={"windows":0,"frames":0,"nid_valid":0,"tsbk":0,"grants":0}
+        self.last_window={}
+    def feed(self, samples, t=None):
+        import time as _t
+        s=np.asarray(samples,np.complex64); m=len(s)
+        if m:
+            ph=self.acc+self.shift*np.arange(m)/self.rate
+            self.buf=np.concatenate([self.buf, s*np.exp(-2j*np.pi*ph).astype(np.complex64)])
+            self.acc=(self.acc+self.shift*m/self.rate)%1.0
+        while len(self.buf)>=self.win:
+            self._decode(self.buf[:self.win], t if t is not None else _t.time())
+            self.buf=self.buf[self.adv:]
+    def _decode(self, y, now):
+        r=process(y, self.rate, fc=self.fc, status_phase=self.status_phase, do_combine=True)
+        st=self.stats; st["windows"]+=1; st["frames"]+=r["n_frames"]
+        st["nid_valid"]+=r["n_bch_valid"]; st["tsbk"]+=r["n_tsbk"]; self.last_window=r
+        if self.status_phase is None:
+            if r.get("nac")==PSERN_NAC and r["n_bch_valid"]>=2: self.status_phase=r["status_phase"]
+        elif r["n_frames"]>=6 and r["n_bch_valid"]==0:
+            self.status_phase=None                            # phase drifted/wrong -> re-search next window
+        for k,v in r["iden"].items(): self.iden[k]=v
+        self.sysinfo.update(r["sysinfo"])
+        for iden,chan,tg,src in r["grants"]:
+            key=(tg,chan)
+            if key in self.last and now-self.last[key]<self.dedup: self.last[key]=now; continue
+            self.last[key]=now; st["grants"]+=1
+            if self.on_grant: self.on_grant(tg, chan_freq(self.iden,iden,chan), src, iden, chan)
+        if self.on_window: self.on_window(r)

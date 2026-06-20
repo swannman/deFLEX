@@ -54,9 +54,10 @@ def est_foff(y, fs=48000.0, lo=-4000, hi=4000, step=100):
         if c>best[0]: best=(c,foff)
     return best[1]
 
-def demod(y, fs=48000.0, foff=None):
-    """H-DQPSK demod -> (dphi array, complex sync-correlation, sync peak positions).
-    foff: carrier offset (Hz) removed BEFORE the matched filter; None => auto-estimate."""
+def demod_full(y, fs=48000.0, foff=None):
+    """H-DQPSK demod core. Returns dict with: dphi (differential phase), d (complex differential
+    sym[n]*conj(sym[n-1]) -- the SOFT metric source), sym (complex symbols), cc (sync correlation),
+    mag, pk (sync peaks), foff, ph (best integer timing phase). foff removed BEFORE the RRC."""
     sps=fs/6000.0; spsr=int(round(sps))
     if foff is None: foff=est_foff(y,fs)
     if foff: y=y*np.exp(-2j*np.pi*foff*np.arange(len(y))/fs)
@@ -65,9 +66,14 @@ def demod(y, fs=48000.0, foff=None):
     for ph in range(spsr):
         sym=yf[ph::spsr]; d=sym[1:]*np.conj(sym[:-1]); u=d/(np.abs(d)+1e-12)
         cc=np.convolve(u,np.conj(_E[::-1]),"valid")/len(_E); mag=np.abs(cc)
-        if best is None or np.max(mag)>best[0]: best=(float(np.max(mag)),np.angle(d),cc,mag)
-    _,dphi,cc,mag=best
-    return dphi,cc,np.where(mag>0.85)[0],mag
+        if best is None or np.max(mag)>best[0]: best=(float(np.max(mag)),np.angle(d),cc,mag,d,sym,ph)
+    _,dphi,cc,mag,d,sym,ph=best
+    return dict(dphi=dphi,d=d,sym=sym,cc=cc,mag=mag,pk=np.where(mag>0.85)[0],foff=foff,ph=ph)
+
+def demod(y, fs=48000.0, foff=None):
+    """H-DQPSK demod -> (dphi, complex sync-correlation, sync peaks, mag). foff removed pre-RRC."""
+    r=demod_full(y,fs,foff)
+    return r["dphi"],r["cc"],r["pk"],r["mag"]
 
 def codeword20(dphi, cc, pos):
     """Derotate by the local carrier offset and hard-decode the 20-dibit ISCH/sync field at pos."""

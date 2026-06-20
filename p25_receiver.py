@@ -82,7 +82,7 @@ def main():
             if len(stream.iden)>_iden_n:                      # learned a new IDEN_UP -> persist it
                 _iden_n=len(stream.iden); save_iden(a.idenfile, stream.iden)
                 print("%s  📡 IDEN learned: %s  (saved %s)" % (time.strftime("%H:%M:%S"),
-                      {i:"base %.4f MHz / %d Hz"%(b*5/1e6,sp*125) for i,(b,sp) in stream.iden.items()},
+                      {i:"base %.4f MHz / %d kHz / %d-slot"%(e[0]*5/1e6,e[1]*125/1000,(e[2] if len(e)>2 else 1)) for i,e in stream.iden.items()},
                       a.idenfile), flush=True)
             if now-last>=8:
                 last=now; r=stream.last_window; s=stream.stats
@@ -104,6 +104,6 @@ def main():
               (("0x%05X"%w if w is not None else "?"),("0x%03X"%si if si is not None else "?"),
                sy.get("RFSS","?"),sy.get("SITE","?")))
     if stream.iden:
-        print("# iden->freq: %s" % {i:"base %.4f MHz / %d Hz"%(b*5/1e6,sp*125) for i,(b,sp) in stream.iden.items()})
+        print("# iden->freq: %s" % {i:"base %.4f MHz / %d kHz / %d-slot"%(e[0]*5/1e6,e[1]*125/1000,(e[2] if len(e)>2 else 1)) for i,e in stream.iden.items()})
 
 if __name__=="__main__": main()

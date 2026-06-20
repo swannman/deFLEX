@@ -11,8 +11,8 @@ PSERN_NAC=0x3A5
 DUID={0x0:"HDU",0x3:"TDU",0x5:"LDU1",0x7:"TSBK",0xA:"LDU2",0xC:"PDU",0xF:"TDULC"}
 OPN={0x00:"GRP_V_GRANT",0x02:"GRP_V_GRANT_UPD",0x03:"GRP_V_GRANT_UPD_EXP",0x04:"UU_V_GRANT",
      0x06:"UU_V_GRANT_UPD",0x16:"SNDCP_GRANT",0x27:"DENY_RSP",0x28:"GRP_AFF_RSP",0x29:"SCCB_EXP",
-     0x2C:"U_REG_RSP",0x2F:"U_DEREG_ACK",0x34:"IDEN_UP_VU",0x39:"SCCB",0x3A:"RFSS_STS",
-     0x3B:"NET_STS",0x3C:"ADJ_STS",0x3D:"IDEN_UP"}
+     0x2C:"U_REG_RSP",0x2F:"U_DEREG_ACK",0x33:"IDEN_UP_TDMA",0x34:"IDEN_UP_VU",0x39:"SCCB",
+     0x3A:"RFSS_STS",0x3B:"NET_STS",0x3C:"ADJ_STS",0x3D:"IDEN_UP"}
 
 # ===== BCH(63,16,t=11) NID FEC: narrow-sense, GF(2^6), x^6+x+1; ML over all 2^16 codewords =====
 def _gf6():
@@ -110,10 +110,12 @@ def trellis_soft(soft,start):                             # soft-decision Viterb
     buf=[0]*12
     for d in range(48): buf[d>>2]|=seq[d]<<(6-((d%4)*2))
     return buf
+_TDMA_SLOTS=[1,1,1,2,4,2,2,2,2,2,2,2,2,2,2,2]            # channel_type -> slots/carrier (op25)
 def parse_tsbk(blk, iden, grants, opcount, sysinfo):
     op=blk[0]&0x3f; opcount[op]=opcount.get(op,0)+1
-    A=int.from_bytes(bytes(blk[2:10]),"big")
-    if op==0x3d:   iden[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF)   # base[5Hz], spacing[125Hz]
+    A=int.from_bytes(bytes(blk[2:10]),"big")              # iden value = (base[5Hz], spacing[125Hz], slots)
+    if op==0x3d:   iden[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF,1)             # FDMA IDEN_UP
+    elif op==0x33: iden[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF,_TDMA_SLOTS[(A>>56)&0xF])  # TDMA IDEN_UP
     elif op==0x3b: sysinfo["WACN"]=(A>>36)&0xFFFFF; sysinfo["SYSID"]=(A>>24)&0xFFF
     elif op==0x3a: sysinfo["RFSS"]=blk[3]; sysinfo["SITE"]=blk[4]
     elif op==0x00: grants.append((blk[3]>>4,((blk[3]&0xf)<<8)|blk[4],(blk[5]<<8)|blk[6],(blk[7]<<16)|(blk[8]<<8)|blk[9]))
@@ -121,9 +123,10 @@ def parse_tsbk(blk, iden, grants, opcount, sysinfo):
         for o in (2,6):
             tg=(blk[o+2]<<8)|blk[o+3]
             if tg: grants.append((blk[o]>>4,((blk[o]&0xf)<<8)|blk[o+1],tg,0))
-def chan_freq(iden_tbl, iden, chan):
+def chan_freq(iden_tbl, iden, chan):                      # TDMA: LSBs select the slot -> divide by slots
     if iden not in iden_tbl: return None
-    base,spac=iden_tbl[iden]; return (base*5+chan*spac*125)/1e6
+    e=iden_tbl[iden]; slots=e[2] if len(e)>2 else 1
+    return (e[0]*5 + (chan//slots)*e[1]*125)/1e6
 
 # ===== front end =====
 def _rrc(beta,sps,span):

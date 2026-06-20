@@ -75,7 +75,9 @@ if DIV:
     def _snr(yy):
         ff,P=_welch(yy,fs=rate,nperseg=8192,return_onesided=False); ff=np.fft.fftshift(ff); P=np.fft.fftshift(P)
         return float(P[np.abs(ff)<6.25e3].mean()/(np.median(P[(np.abs(ff)>50e3)&(np.abs(ff)<250e3)])+1e-30))
-    w0=_snr(y0); w1=_snr(y1); win=4800; y=np.empty_like(y0)
+    w0=_snr(y0); w1=_snr(y1)
+    if w1>w0: y0,y1,w0,w1=y1,y0,w1,w0                       # co-phase off the better-SNR channel
+    win=4800; y=np.empty_like(y0)
     for i in range(0,len(y0),win):
         a=y0[i:i+win]; b=y1[i:i+win]; h=np.vdot(a,b)/(np.vdot(a,a)+1e-12)  # h1/h0 (phase+amp)
         ph=np.conj(h)/(abs(h)+1e-12)                                       # co-phase ch1 -> ch0

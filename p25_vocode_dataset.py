@@ -37,7 +37,7 @@ def process(path, text, outdir, idx, rng):
     d=degrade(v,p,4,rng)
     d16=resample_poly(d/32768.0,2,1)                      # 8k -> 16k for Whisper
     out="%s/clip_%06d.wav"%(outdir,idx)
-    sf.write(out, np.clip(d16,-1,1).astype(np.float32), 16000)
+    sf.write(out, np.clip(d16,-1,1).astype(np.float32), 16000, subtype="PCM_16")  # half the disk
     return {"audio":out,"text":text,"dropout_p":round(p,3)}
 
 def librispeech_items(root):

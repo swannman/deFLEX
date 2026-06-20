@@ -10,7 +10,7 @@ import multiprocessing as mp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scipy.signal import resample_poly
 import p25p2_voice as V, p25p2_track as T, p25p2_audio as A, p25p2_mrc as MR
-import p25_data as D, p25_pdu as PDU
+import p25_data as D, p25_pdu as PDU, p25_tg as TG
 
 SPOOL=os.path.expanduser("~/p25spool"); RESULTS=os.path.expanduser("~/p25_live_results.jsonl")
 VOCODE="/tmp/p25vocode"; HERE=os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +37,7 @@ def worker(wid):
         try:
             d=np.load(fp, allow_pickle=True); meta=json.loads(str(d["meta"]))
             lat=time.time()-meta["capture_time"]; ch0=d["ch0"]; ch1=d["ch1"]
-            res={"t":time.strftime("%H:%M:%S"),"kind":meta["kind"],"tg":meta["tg"],
+            res={"t":time.strftime("%H:%M:%S"),"kind":meta["kind"],"tg":meta["tg"],"label":TG.label(meta["tg"]),
                  "freq_mhz":round(meta["freq_hz"]/1e6,4),"dur_s":round(meta["dur_s"],1),"latency_s":round(lat,1)}
             if meta["kind"]=="voice":
                 comb,_=MR.mrc([ch0,ch1])
@@ -56,7 +56,7 @@ def worker(wid):
                 res["pdus"]=pdus; res["n_pdu"]=len(pdus)
             with open(RESULTS,"a") as fh: fh.write(json.dumps(res)+"\n")
             tag=res.get("transcript") if meta["kind"]=="voice" else ("%d PDUs"%res.get("n_pdu",0))
-            print("[w%d +%.0fs lat] %s TG%s %.4f: %s"%(wid,lat,meta["kind"],meta["tg"],res["freq_mhz"],tag or "(silent)"),flush=True)
+            print("[w%d +%.0fs lat] %s TG%s %s: %s"%(wid,lat,meta["kind"],meta["tg"],TG.label(meta["tg"]),tag or "(silent)"),flush=True)
         except Exception as e:
             print("[w%d] ERROR %s: %s"%(wid,os.path.basename(f),repr(e)[:120]),flush=True)
         finally:

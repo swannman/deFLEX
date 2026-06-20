@@ -12,11 +12,13 @@ import multiprocessing as mp
 from multiprocessing import shared_memory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scipy.signal import firwin, upfirdn
-import p25_core as P, p25_tsbk as TB
+import p25_core as P, p25_tsbk as TB, p25_tg as TG
 import uhd
 
 RATE=4.8e6; CEN=852.7e6; CTRL=854.28750e6; GAIN=float(os.environ.get("P25_GAIN","32"))
 RING_S=60.0; SPOOL=os.path.expanduser("~/p25spool"); CALL_END_S=2.5; FS=48000.0
+TG_MODE=os.environ.get("P25_TG_MODE","pubsafety")   # all | pubsafety | known (see p25_tg.want)
+DISC_PATH=os.path.expanduser("~/p25_discovered_tgs.json")
 os.makedirs(SPOOL, exist_ok=True)
 
 def reader_proc(shm_name, N, wpos, stop_val):
@@ -79,7 +81,7 @@ def main():
                 {"kind":kind,"tg":tg,"freq_hz":freq,"enc":enc,"capture_time":t_cap,"fs":FS,"dur_s":M/FS}))
     for _ in range(4): threading.Thread(target=grabber,daemon=True).start()
 
-    active={}
+    active={}; disc={}   # disc: tg -> [count, first_seen_epoch]
     def control():
         ctaps=firwin(1201,12000.0/(RATE/2)).astype(np.float32); win=int(2.0*RATE); dec=int(round(RATE/FS))
         last_proc=0; sp=[None]
@@ -95,11 +97,15 @@ def main():
             for blk in res.get("tsbk_blocks",[]):
                 e=TB.parse(blk); k=e.get("kind")
                 if k in ("grant","grant_upd") and e.get("tg") and e.get("ch"):
+                    tg=e["tg"]
+                    if tg not in disc: disc[tg]=[0,time.time()]
+                    disc[tg][0]+=1
+                    if e.get("emergency"): log_event({"t":time.strftime("%H:%M:%S"),"EMERGENCY":True,"tg":tg,"label":TG.label(tg),"unit":e.get("unit")})
+                    if not TG.want(tg, TG_MODE): continue          # talkgroup filter (unknowns kept)
                     fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
                     if not fr or not 850.0<fr<856.0: continue
                     fhz=round(fr*1e6); enc=bool(e.get("encrypted"))
-                    if e.get("emergency"): log_event({"t":time.strftime("%H:%M:%S"),"EMERGENCY":True,"tg":e["tg"],"unit":e.get("unit")})
-                    if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":e["tg"],"enc":enc,"kind":"voice","t_start":time.time()}
+                    if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":tg,"enc":enc,"kind":"voice","t_start":time.time()}
                     else: active[fhz]["last_idx"]=w; active[fhz]["enc"]|=enc
                 elif k in ("data_ch","data_grant") and e.get("ch"):
                     fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
@@ -122,11 +128,19 @@ def main():
         while a.minutes==0 or time.time()-t0<a.minutes*60:
             time.sleep(5)
             sp=glob.glob(SPOOL+"/*.npz"); ages=[time.time()-os.path.getmtime(f) for f in sp]
+            unknown=sum(1 for tg in disc if TG.lookup(tg) is None)
             m={"t":time.strftime("%H:%M:%S"),"ring_fill":round(min(1.0,ring.pos()/N),2),"active_calls":len(active),
-               "spool_depth":len(sp),"spool_oldest_s":round(max(ages),1) if ages else 0,"drops":drop[0],"grab_q":grabq.qsize()}
+               "spool_depth":len(sp),"spool_oldest_s":round(max(ages),1) if ages else 0,"drops":drop[0],"grab_q":grabq.qsize(),
+               "tg_mode":TG_MODE,"tgs_seen":len(disc),"tgs_unknown":unknown}
             json.dump(m,open(os.path.expanduser("~/p25_live_metrics.json"),"w"))
-            print("%s METRICS active=%d spool=%d oldest=%ss grabq=%d drops=%d ringfill=%.2f"%(
-                m["t"],m["active_calls"],m["spool_depth"],m["spool_oldest_s"],m["grab_q"],m["drops"],m["ring_fill"]),flush=True)
+            # flush the discovered-TG table (sorted by activity) so RR gaps can be identified
+            dd={str(tg):{"count":c,"first_seen":time.strftime("%Y-%m-%d %H:%M",time.localtime(t0_)),
+                         "label":TG.label(tg),"known":TG.lookup(tg) is not None,"monitored":TG.want(tg,TG_MODE)}
+                for tg,(c,t0_) in sorted(disc.items(),key=lambda kv:-kv[1][0])}
+            json.dump(dd,open(DISC_PATH,"w"),indent=1)
+            print("%s METRICS active=%d spool=%d oldest=%ss grabq=%d drops=%d ringfill=%.2f | TGs seen=%d (%d unknown) mode=%s"%(
+                m["t"],m["active_calls"],m["spool_depth"],m["spool_oldest_s"],m["grab_q"],m["drops"],m["ring_fill"],
+                len(disc),unknown,TG_MODE),flush=True)
     except KeyboardInterrupt: pass
     stop.set(); stop_val.value=1; time.sleep(1); rp.terminate(); shm.close(); shm.unlink()
 

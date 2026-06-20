@@ -16,6 +16,19 @@ ISCH_MAP=eval(re.search(r"ISCH_MAP=(\{.*?\})\n",open(os.path.join(_here,"p25_dia
 _IK=np.array(list(ISCH_MAP),dtype=np.uint64); _IV=np.array(list(ISCH_MAP.values()))
 EXPECTED_SYNC=[0,1,-2,-2,4,5,-2,-2,8,9,-2,-2]            # superframe pos -> I-ISCH checkval (-2 = S-ISCH/sync)
 WHICH_SLOT=[0,1,0,1,0,1,0,1,0,1,1,0]                     # superframe pos -> physical slot
+# DUID: 8-bit codeword from burst dibits[20,57,142,179] -> burst type (op25 p25p2_duid)
+DUID_LOOKUP=[0,0,0,-1,0,-1,-1,1,0,-1,-1,4,-1,8,2,-1,0,-1,-1,1,-1,1,1,1,-1,3,9,-1,5,-1,-1,1,
+ 0,-1,-1,10,-1,6,2,-1,-1,3,2,-1,2,-1,2,2,-1,3,7,-1,11,-1,-1,1,3,3,-1,3,-1,3,2,-1,
+ 0,-1,-1,4,-1,6,12,-1,-1,4,4,4,5,-1,-1,4,-1,13,7,-1,5,-1,-1,1,5,-1,-1,4,5,5,5,-1,
+ -1,6,7,-1,6,6,-1,6,14,-1,-1,4,-1,6,2,-1,7,-1,7,7,-1,6,7,-1,-1,3,7,-1,5,-1,-1,15,
+ 0,-1,-1,10,-1,8,12,-1,-1,8,9,-1,8,8,-1,8,-1,13,9,-1,11,-1,-1,1,9,-1,9,9,-1,8,9,-1,
+ -1,10,10,10,11,-1,-1,10,14,-1,-1,10,-1,8,2,-1,11,-1,-1,10,11,11,11,-1,-1,3,9,-1,11,-1,-1,15,
+ -1,13,12,-1,12,-1,12,12,14,-1,-1,4,-1,8,12,-1,13,13,-1,13,-1,13,12,-1,-1,13,9,-1,5,-1,-1,15,
+ 14,-1,-1,10,-1,6,12,-1,14,14,14,-1,14,-1,-1,15,-1,13,7,-1,11,-1,-1,15,14,-1,-1,15,-1,15,15,15]
+DUID_NAME={0:"4V",6:"2V",3:"SACCH",9:"FACCH",12:"uSACCH",13:"uLCCH",15:"uFACCH"}
+def burst_duid(dib180):                                  # dib180: 180 sliced dibits of a burst -> type or -1
+    cw=(int(dib180[20])<<6)+(int(dib180[57])<<4)+(int(dib180[142])<<2)+int(dib180[179])
+    return DUID_LOOKUP[cw]
 
 def isch_lookup(cw):
     if cw in ISCH_MAP: return ISCH_MAP[cw]
@@ -72,6 +85,18 @@ def main(path):
     print("  superframe positions seen:", dict(sorted(collections.Counter(cvs).items())))
     print("  (expected I-ISCH positions: 0,1,4,5,8,9) =>", "✅ superframe framing valid"
           if cvs and set(cvs)<=set(EXPECTED_SYNC) else "check")
+    # DUID burst-type classification over all 180-dibit burst boundaries -> locate 4V/2V voice
+    seen=set(); types=collections.Counter()
+    for p in pk:
+        for k in range(-8,9):
+            q=p+k*180
+            if q in seen or q<0 or q+180>len(dphi): continue
+            seen.add(q); th=np.angle(cc[min(q,len(cc)-1)])
+            bt=burst_duid(slice_dibits(dphi[q:q+180]-th))
+            if bt>=0: types[bt]+=1
+    voice=types[0]+types[6]
+    print("  burst types (DUID): %s"%{DUID_NAME.get(k,"t%d"%k):v for k,v in types.most_common()})
+    print("  => %d voice bursts (4V/2V) located %s"%(voice,"✅ VOICE BURSTS LOCATED" if voice>=3 else ""))
     return sframe
 
 if __name__=="__main__":

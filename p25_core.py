@@ -291,6 +291,7 @@ def process(y_bb, rate, fc=854.28750e6, status_phase=None, do_combine=True, comb
     iden={}; grants=[]; opcount={}; sysinfo={}
     for blk in uniq.values(): parse_tsbk(blk,iden,grants,opcount,sysinfo)
     out.update({"sysinfo":sysinfo,"iden":iden,"grants":grants,"opcodes":opcount,
+                "tsbk_blocks":[list(b) for b in uniq.values()],  # raw CRC-valid TSBKs for full harvest
                 "n_tsbk":len(uniq),"n_solo":nsolo,"n_combine":len(uniq)-nsolo,"n_gated":len(fsoft)})
     return out
 

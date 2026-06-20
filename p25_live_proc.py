@@ -37,7 +37,8 @@ def worker(wid):
         try:
             d=np.load(fp, allow_pickle=True); meta=json.loads(str(d["meta"]))
             lat=time.time()-meta["capture_time"]; ch0=d["ch0"]; ch1=d["ch1"]
-            res={"t":time.strftime("%H:%M:%S"),"kind":meta["kind"],"tg":meta["tg"],"label":TG.label(meta["tg"]),
+            res={"t":time.strftime("%H:%M:%S"),"capture_epoch":meta["capture_time"],"kind":meta["kind"],
+                 "tg":meta["tg"],"label":TG.label(meta["tg"]),"svc":TG.svc(meta["tg"]),
                  "freq_mhz":round(meta["freq_hz"]/1e6,4),"dur_s":round(meta["dur_s"],1),"latency_s":round(lat,1)}
             if meta["kind"]=="voice":
                 comb,_=MR.mrc([ch0,ch1])

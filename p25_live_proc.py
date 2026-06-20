@@ -19,13 +19,16 @@ def transcribe(model, pcm_i16):
     if pcm_i16.size<8000: return ""                       # <1s -> skip
     x=pcm_i16.astype(np.float32)/32768.0
     x16=resample_poly(x,2,1).astype(np.float32)           # 8k -> 16k for Whisper
-    segs,_=model.transcribe(x16, language="en", beam_size=1, vad_filter=True)
+    segs,_=model.transcribe(x16, language="en", beam_size=2, vad_filter=True,
+                            condition_on_previous_text=False,   # stop runaway "Second part. Second part." repetition
+                            no_speech_threshold=0.6, compression_ratio_threshold=2.2)
     return " ".join(s.text.strip() for s in segs).strip()
 
 def worker(wid):
     V.SCR=V.load_scramble(os.path.join(HERE,"p25_scramble_3A5.txt"))
     from faster_whisper import WhisperModel
-    model=WhisperModel("base.en", device="cpu", compute_type="int8", cpu_threads=2)
+    mdl=os.environ.get("P25_WHISPER_MODEL","medium.en")   # base.en->medium.en: clear quality win, backlog absorbs the cost
+    model=WhisperModel(mdl, device="cpu", compute_type="int8", cpu_threads=4)
     sf="/tmp/sf%d.bin"%wid; raw="/tmp/pcm%d.raw"%wid
     while True:
         files=glob.glob(SPOOL+"/*.npz")

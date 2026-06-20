@@ -3,11 +3,14 @@
 # descramble -> voice-subframe deinterleave (extract_vcw) -> Golay(24,12)/(23,12) FEC -> AMBE+2
 # parameters u[4]. Used by p25_p2_offline.py against a saved call (p25_capture_voice.py).
 #
-# STATUS: chain ported and runs, but on real bursts the Golay error rate is still high -> one
-# remaining bit-convention/alignment detail (deinterleave bit order, c-int endianness, burst-start
-# alignment, or the Golay info-bit position vs op25's gly24128Dec) plus marginal SNR. Validate via
-# low Golay errors (clean AMBE codewords), then feed u[4] to the AMBE vocoder (op25 imbe_vocoder /
-# mbelib -- C, the reuse point) -> PCM -> Whisper.
+# STATUS: VALIDATED. The chain matches op25 line-for-line (extract_vcw deinterleave, Golay 0xC75,
+# the m1 PRNG, the descramble formula, and the network-scramble sequence is byte-identical to op25's
+# lfsr.py) and the dibit phase->value map is the identity (0,1,2,3). On the saved call it recovers
+# bit-exact AMBE+2 codewords -- 63 voice subframes decode with ZERO Golay errors, all inside the
+# strongest voiced block. The earlier "high error" symptom was NOT in this chain: the demod was
+# matched-filtering before removing the ~3.25 kHz clone carrier offset (now fixed in
+# p25_p2_offline.demod/est_foff). Remaining: feed u[4] to the AMBE vocoder (op25 imbe_vocoder /
+# mbelib -- C, the reuse point) -> PCM -> Whisper. See p25_p2_decode.py for the full tracked decoder.
 import os, numpy as np
 from itertools import combinations
 

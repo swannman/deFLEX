@@ -40,9 +40,27 @@ def _rrc(b,sps,sp):
     h[np.abs(x)<1e-8]=1-b+4*b/np.pi; return h/np.sqrt(np.sum(h**2))
 def slice_dibits(dphi): return np.argmin(np.abs(((dphi[:,None]-DPHI[None,:]+np.pi)%(2*np.pi))-np.pi),axis=1)
 
-def demod(y, fs=48000.0):
-    """H-DQPSK demod -> (dphi array, complex sync-correlation, sync peak positions)."""
-    sps=fs/6000.0; spsr=int(round(sps)); yf=np.convolve(y,_rrc(0.2,sps,8),"same")
+def est_foff(y, fs=48000.0, lo=-4000, hi=4000, step=100):
+    """Carrier offset (Hz) that best CENTRES the signal in the RRC matched filter. The B210 clone
+    leaves a ~3 kHz residual on the voice baseband; differential demod hides it but an off-centre
+    signal sits half outside the matched filter -> ISI/SNR loss. Pick the offset maximising sync
+    count (tripling vs uncorrected). Removing this BEFORE the RRC is the key voice-decode fix."""
+    sps=fs/6000.0; rrc=_rrc(0.2,sps,8); n=np.arange(len(y)); best=(-1.0,0)
+    for foff in range(lo,hi,step):
+        yf=np.convolve(y*np.exp(-2j*np.pi*foff*n/fs),rrc,"same"); c=0
+        for ph in range(int(round(sps))):
+            sym=yf[ph::int(round(sps))]; d=sym[1:]*np.conj(sym[:-1]); u=d/(np.abs(d)+1e-12)
+            cc=np.abs(np.convolve(u,np.conj(_E[::-1]),"valid"))/len(_E); c=max(c,int((cc>0.85).sum()))
+        if c>best[0]: best=(c,foff)
+    return best[1]
+
+def demod(y, fs=48000.0, foff=None):
+    """H-DQPSK demod -> (dphi array, complex sync-correlation, sync peak positions).
+    foff: carrier offset (Hz) removed BEFORE the matched filter; None => auto-estimate."""
+    sps=fs/6000.0; spsr=int(round(sps))
+    if foff is None: foff=est_foff(y,fs)
+    if foff: y=y*np.exp(-2j*np.pi*foff*np.arange(len(y))/fs)
+    yf=np.convolve(y,_rrc(0.2,sps,8),"same")
     best=None
     for ph in range(spsr):
         sym=yf[ph::spsr]; d=sym[1:]*np.conj(sym[:-1]); u=d/(np.abs(d)+1e-12)

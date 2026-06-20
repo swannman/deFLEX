@@ -1,0 +1,11 @@
+{
+ "tg": 213,
+ "freq_hz": 851187500.0,
+ "fs": 48000.0,
+ "n_syncs": 119,
+ "burst_period": 180,
+ "sym_rate": 6000,
+ "sync_magic": "0x575D57F7FF",
+ "dtype": "complex64",
+ "note": "clean framed P25P2 voice call for offline decode"
+}

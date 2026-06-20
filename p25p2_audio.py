@@ -9,8 +9,8 @@ import p25_p2_offline as O
 import p25p2_voice as V
 import p25p2_track as T
 
-def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):
-    y=np.fromfile(path,dtype=np.complex64); fs=48000.0
+def emit_baseband(y, out="/tmp/p25_subframes.bin", fs=48000.0, tlo=None, thi=None):
+    """Emit the voice slot's time-ordered 36-dibit AMBE subframes from a baseband array."""
     dphi,cc,pk,mag,th,foff=T.demod_call(y,fs)
     pdus=T.find_mac_pdus(dphi,cc,pk,th); q0,pos0,agree,total=T.lock_grid(pdus)
     # which slot carries voice? the slot with the most 4V/2V bursts
@@ -39,6 +39,10 @@ def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):
     print("voice slot %d (%d/%d voice bursts); emitted %d AMBE subframes (%.1fs audio) -> %s"%(
         vslot,vc[vslot],sum(vc.values()),len(subs),len(subs)*0.02,out))
     return len(subs)
+
+def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):
+    y=np.fromfile(path,dtype=np.complex64)
+    return emit_baseband(y, out, 48000.0, tlo, thi)
 
 if __name__=="__main__":
     if not hasattr(V,"SCR"): V.SCR=V.load_scramble("p25_scramble_3A5.txt")

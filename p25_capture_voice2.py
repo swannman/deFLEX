@@ -14,9 +14,10 @@ import uhd
 usrp=uhd.usrp.MultiUSRP("type=b200")
 CHS=[0,1]
 for ch in CHS: usrp.set_rx_antenna("RX2",ch)
-rate=float(os.environ.get("P25_RATE","5.0e6")); gain=float(os.environ.get("P25_GAIN","32"))
+rate=float(os.environ.get("P25_RATE","4.8e6")); gain=float(os.environ.get("P25_GAIN","32"))
 SECS=float(sys.argv[1]) if len(sys.argv)>1 else 20.0
-cen=852.7e6; CTRL=854.28750e6; OUTDIR="/tmp"   # 5 MHz @ 852.7 -> 850.2..855.2 covers CC + voice
+cen=852.7e6; CTRL=854.28750e6; OUTDIR="/tmp"   # 4.8 MHz (=100*48k, exact decimation) @ 852.7
+                                                # -> 850.3..855.1 covers CC + voice; clean 48 kHz DDC
 raw=np.asarray(usrp.recv_num_samps(int(rate*SECS),cen,rate,CHS,gain)).astype(np.complex64)
 if raw.ndim==1: raw=raw.reshape(1,-1)
 nch=raw.shape[0]; n=np.arange(raw.shape[1])
@@ -37,11 +38,26 @@ for ig,cg,tg,src in res["grants"]:
 print("control acq %.2f, NAC 0x%s, %d in-band voice grants"%(res["max_corr"],("%03X"%res["nac"]) if res["nac"] else "--",len(vf)))
 if not vf: print("no in-band voice grant this window; retry"); sys.exit(0)
 
-# pick the strongest grant by voice-band burst span on antenna 0
-def span_db(x,f):
-    yv,_=ddc(x,f,48000.0,14000.0); e=np.abs(yv)
-    return 10*np.log10(np.percentile(e,95)**2/(np.percentile(e,20)**2+1e-20))
-tg,f=max(vf,key=lambda v:span_db(raw[0],v[1]))
+# pick the best voice grant by H-DQPSK sync count (decode quality), preferring the 851-852 TDMA band
+vf=list({round(v[1]/1e3):v for v in vf}.values())                 # dedupe by ~kHz
+band=[v for v in vf if 851.0e6<=v[1]<=852.2e6] or vf              # prefer the voice band
+xslice=raw[0,:8_000_000]; ns=np.arange(xslice.shape[0])
+_SY=[(0x575D57F7FF>>(2*(19-i)))&3 for i in range(20)]
+_DPH=np.array([np.pi/4,3*np.pi/4,-np.pi/4,-3*np.pi/4]); _E=np.exp(1j*_DPH[_SY])
+def nsync(f):
+    dec=int(round(rate/48000.0)); taps=firwin(601,14000/(rate/2)).astype(np.float32)
+    yv=upfirdn(taps,(xslice*np.exp(-2j*np.pi*(f-cen)*ns/rate)).astype(np.complex64),1,dec)
+    yf=np.convolve(yv,np.ones(1)/1,"same"); best=0
+    for fo in range(2000,4000,400):  # crude offset removal for sync count
+        z=yv*np.exp(-2j*np.pi*fo*np.arange(len(yv))/48000.0); best2=0
+        for ph in range(8):
+            s=z[ph::8]; d=s[1:]*np.conj(s[:-1]); u=d/(np.abs(d)+1e-12)
+            c=np.abs(np.convolve(u,np.conj(_E[::-1]),"valid"))/len(_E); best2=max(best2,int((c>0.85).sum()))
+        best=max(best,best2)
+    return best
+scored=sorted(((nsync(f),tg,f) for tg,f in band), reverse=True)
+print("top grants by sync count: "+", ".join("TG%d@%.4f(%dsync)"%(t,f/1e6,s) for s,t,f in scored[:5]))
+_,tg,f=scored[0]
 # DDC the voice channel from BOTH antennas at 48 kHz
 ys=[]; fsv=None
 for c in range(nch):

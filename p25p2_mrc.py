@@ -5,9 +5,19 @@
 # vs the MRC combine. Diversity is the lever for the fading that limits single-antenna yield (the
 # channel is flat -> AWGN/fading-bound; equalizer tested and does not help).
 import sys, json, numpy as np
+from fractions import Fraction
+from scipy.signal import resample_poly
 import p25_p2_offline as O
 import p25p2_voice as V
 import p25p2_track as T
+
+def to_48k(y, fs):
+    """Resample to EXACTLY 48000 Hz. Captures at a rate not divisible by 48000 (e.g. 5 MHz/104 =
+    48077 Hz) leave a ~1600 ppm symbol-clock error that the integer-sps demod can't track -> garbage
+    data even at high SNR. This makes sps land on exactly 8.0."""
+    if abs(fs-48000.0)<0.5: return y
+    r=Fraction(48000.0/fs).limit_denominator(4000)
+    return resample_poly(y, r.numerator, r.denominator).astype(np.complex64)
 
 def vsnr(y, fs=48000.0):
     Y=np.fft.fftshift(np.fft.fft(y[:1<<16] if len(y)>=1<<16 else y)); f=np.fft.fftshift(np.fft.fftfreq(len(Y),1/fs))
@@ -56,8 +66,8 @@ def main(path):
     j=json.load(open(path.replace(".c2file",".json")))
     nch,N=j["shape"]; fs=j["fs"]
     data=np.fromfile(path,dtype=np.complex64).reshape(nch,N)
-    ys=[data[c] for c in range(nch)]
-    print("%s: %d ch x %.1fs, per-ch SNR(dB) %s"%(path,nch,N/fs,[round(10*np.log10(vsnr(y,fs)),1) for y in ys]))
+    ys=[to_48k(data[c],fs) for c in range(nch)]; fs=48000.0    # land symbol clock on exactly 8.0 sps
+    print("%s: %d ch x %.1fs, per-ch SNR(dB) %s"%(path,nch,len(ys[0])/fs,[round(10*np.log10(vsnr(y,fs)),1) for y in ys]))
     comb,w=mrc(ys,fs)
     for lbl,y in [("ant0",ys[0])]+([("ant1",ys[1])] if nch>1 else [])+[("MRC ",comb)]:
         r=frame_yield(y,fs)

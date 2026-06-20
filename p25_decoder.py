@@ -6,6 +6,7 @@
 # symbol-phase guess) -> data-aided timing at each sync -> NID/NAC decode.
 # We proved we hear PSERN 854.2875 cleanly (4/4 C4FM levels) with a ~+2.4 kHz osc offset that
 # exceeds op25's acquisition range; here we remove it exactly and acquire.
+import os
 import numpy as np
 from scipy.signal import firwin, lfilter
 import uhd
@@ -55,14 +56,34 @@ def bch_decode(r63):                                      # r63: 63-bit int (bit
     x=(_CWS ^ np.uint64(r63)).view(np.uint8).reshape(-1,8)
     d=_POP[x].sum(1); i=int(np.argmin(d)); return i,int(d[i])   # info(16b: NAC<<4|DUID), #errors
 
-usrp=uhd.usrp.MultiUSRP("type=b200"); ch=0
-usrp.set_rx_antenna("RX2", ch)
-rate=2.4e6; gain=22
-fc=854.28750e6; shift=0.30e6; cen=fc-shift; SECS=12.0
-usrp.set_rx_gain(gain,ch)
-x=np.asarray(usrp.recv_num_samps(int(rate*SECS),cen,rate,[ch],gain)).reshape(-1)
-t=np.arange(len(x))/rate
-y=x*np.exp(-2j*np.pi*shift*t)
+rate=2.4e6; gain=float(os.environ.get("P25_GAIN","22"))
+fc=854.28750e6; shift=0.30e6; cen=fc-shift; SECS=float(os.environ.get("P25_SECS","12"))
+DIV=os.environ.get("P25_DIVERSITY","0")=="1"; ANT2=os.environ.get("P25_ANT2","RX2")
+usrp=uhd.usrp.MultiUSRP("type=b200")
+chans=[0,1] if DIV else [0]
+usrp.set_rx_antenna("RX2",0); usrp.set_rx_gain(gain,0)
+if DIV: usrp.set_rx_antenna(ANT2,1); usrp.set_rx_gain(gain,1)   # 2nd antenna on side B
+data=np.asarray(usrp.recv_num_samps(int(rate*SECS),cen,rate,chans,gain))
+if data.ndim==1: data=data[None,:]
+t=np.arange(data.shape[1])/rate; dr=np.exp(-2j*np.pi*shift*t)
+if DIV:
+    # spatial maximal-ratio combining. Weight each antenna by its ESTIMATED SNR (not power: a
+    # loud-but-noisy antenna must be down-weighted), co-phase per window, then combine. Graceful:
+    # reduces to the better channel when one antenna is bad; fills fades when both are good.
+    from scipy.signal import welch as _welch
+    y0=data[0]*dr; y1=data[1]*dr
+    def _snr(yy):
+        ff,P=_welch(yy,fs=rate,nperseg=8192,return_onesided=False); ff=np.fft.fftshift(ff); P=np.fft.fftshift(P)
+        return float(P[np.abs(ff)<6.25e3].mean()/(np.median(P[(np.abs(ff)>50e3)&(np.abs(ff)<250e3)])+1e-30))
+    w0=_snr(y0); w1=_snr(y1); win=4800; y=np.empty_like(y0)
+    for i in range(0,len(y0),win):
+        a=y0[i:i+win]; b=y1[i:i+win]; h=np.vdot(a,b)/(np.vdot(a,a)+1e-12)  # h1/h0 (phase+amp)
+        ph=np.conj(h)/(abs(h)+1e-12)                                       # co-phase ch1 -> ch0
+        y[i:i+win]=w0*a+w1*ph*b                                            # SNR-weighted combine
+    print("DIVERSITY (2-ch SNR-weighted MRC): ch0 SNR=%.1f dB, ch1 SNR=%.1f dB (weights %.2f/%.2f)" %
+          (10*np.log10(w0),10*np.log10(w1),w0/(w0+w1),w1/(w0+w1)))
+else:
+    y=data[0]*dr
 
 # channel filter + decimate 2.4M -> 48k (sps=10)
 taps=firwin(801,7000/(rate/2)); y=lfilter(taps,1,y)
@@ -282,37 +303,50 @@ OPN={0x00:"GRP_V_GRANT",0x02:"GRP_V_GRANT_UPD",0x03:"GRP_V_GRANT_UPD_EXP",0x04:"
      0x06:"UU_V_GRANT_UPD",0x16:"SNDCP_GRANT",0x27:"DENY_RSP",0x28:"GRP_AFF_RSP",0x29:"SCCB_EXP",
      0x2C:"U_REG_RSP",0x2F:"U_DEREG_ACK",0x34:"IDEN_UP_VU",0x39:"SCCB",0x3A:"RFSS_STS",
      0x3B:"NET_STS",0x3C:"ADJ_STS",0x3D:"IDEN_UP"}
-IDEN={}; grants=[]; opcount={}; sysinfo={}; tsbk_ok=0; tsbk_try=0; ngate=0
+import itertools
+IDEN={}; grants=[]; opcount={}; sysinfo={}
 NSYM=24+32+3*98+16
+fsoft=[]                                                  # equalized soft bits per gated frame
 for s0,_ in valid:
     if s0+NSYM*sps>=len(f)-2: continue
-    soft,nid_err=frame_eq_soft(s0,C)                      # pilot-aided equalize
-    if soft is None or nid_err>0.45: continue            # drop only garbage frames; let CRC judge the rest
-    ngate+=1
-    for i in range(3):                                    # try each block position (CRC rejects garbage)
+    soft,nid_err=frame_eq_soft(s0,C)
+    if soft is None or nid_err>0.45: continue
+    fsoft.append(soft)
+ngate=len(fsoft)
+uniq={}                                                   # unique CRC-valid 12-byte blocks
+for soft in fsoft:                                        # 1) solo decode, each block position
+    for i in range(3):
         st=112+i*196
-        if st+196>len(soft): break
-        tsbk_try+=1; blk=trellis_soft(soft,st)
-        if _crc16(blk)!=0: continue
-        tsbk_ok+=1; op=blk[0]&0x3f; opcount[op]=opcount.get(op,0)+1
-        A=int.from_bytes(bytes(blk[2:10]),"big")
-        if op==0x3d:                                      # IDEN_UPDATE: channel<->frequency map
-            IDEN[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF) # (base[5Hz], spacing[125Hz])
-        elif op==0x3b:                                    # NET_STS_BCST: WACN + SYSID
-            sysinfo["WACN"]=(A>>36)&0xFFFFF; sysinfo["SYSID"]=(A>>24)&0xFFF
-        elif op==0x3a:                                    # RFSS_STS_BCST: RFSS + site
-            sysinfo["RFSS"]=blk[3]; sysinfo["SITE"]=blk[4]
-        elif op==0x00:                                    # GRP_V_CH_GRANT
-            grants.append((blk[3]>>4,((blk[3]&0xf)<<8)|blk[4],(blk[5]<<8)|blk[6],(blk[7]<<16)|(blk[8]<<8)|blk[9]))
-        elif op==0x02:                                    # GRP_V_CH_GRANT_UPDATE (two channel/group pairs)
-            for o in (2,6):
-                tg=(blk[o+2]<<8)|blk[o+3]
-                if tg: grants.append((blk[o]>>4,((blk[o]&0xf)<<8)|blk[o+1],tg,0))
+        if st+196<=len(soft):
+            blk=trellis_soft(soft,st)
+            if _crc16(blk)==0: uniq.setdefault(bytes(blk),blk)
+nsolo=len(uniq)
+# 2) TIME DIVERSITY: sum soft symbols of frame pairs (repeated msgs add coherently, ~sqrt-N SNR;
+#    different msgs -> garbage rejected by CRC). All frames share the status grid so bits align.
+for a,b in itertools.combinations(range(len(fsoft)),2):
+    for i in range(2):
+        st=112+i*196
+        if st+196<=len(fsoft[a]) and st+196<=len(fsoft[b]):
+            comb=[fsoft[a][st+k]+fsoft[b][st+k] for k in range(196)]
+            blk=trellis_soft(comb,0)
+            if _crc16(blk)==0: uniq.setdefault(bytes(blk),blk)
+ncomb=len(uniq)-nsolo
+for blk in uniq.values():                                 # parse all unique valid TSBKs
+    op=blk[0]&0x3f; opcount[op]=opcount.get(op,0)+1
+    A=int.from_bytes(bytes(blk[2:10]),"big")
+    if op==0x3d:   IDEN[(A>>60)&0xF]=(A&0xFFFFFFFF,(A>>32)&0x3FF)
+    elif op==0x3b: sysinfo["WACN"]=(A>>36)&0xFFFFF; sysinfo["SYSID"]=(A>>24)&0xFFF
+    elif op==0x3a: sysinfo["RFSS"]=blk[3]; sysinfo["SITE"]=blk[4]
+    elif op==0x00: grants.append((blk[3]>>4,((blk[3]&0xf)<<8)|blk[4],(blk[5]<<8)|blk[6],(blk[7]<<16)|(blk[8]<<8)|blk[9]))
+    elif op==0x02:
+        for o in (2,6):
+            tg=(blk[o+2]<<8)|blk[o+3]
+            if tg: grants.append((blk[o]>>4,((blk[o]&0xf)<<8)|blk[o+1],tg,0))
 def chan_freq(iden,chan):
     if iden not in IDEN: return None
     base,spac=IDEN[iden]; return (base*5+chan*spac*125)/1e6
-print("\nTSBK (pilot-equalized soft Viterbi + CRC-16): %d frames passed NID-pilot gate; %d/%d blocks CRC-VALID"
-      % (ngate,tsbk_ok,tsbk_try))
+print("\nTSBK (soft Viterbi + CRC-16, time-diversity combined): %d gated frames; %d unique valid TSBKs (%d solo + %d via soft-combine)"
+      % (ngate,len(uniq),nsolo,ncomb))
 if opcount:
     print("  opcodes decoded: %s" % {("0x%02X/%s"%(o,OPN.get(o,"?"))):n for o,n in sorted(opcount.items(),key=lambda kv:-kv[1])})
 if sysinfo:
@@ -330,7 +364,7 @@ if grants:
     for tg in sorted(seen,key=lambda t:-seen[t][0]):
         n,iden,chan=seen[tg]; fr=chan_freq(iden,chan)
         print("    TG %-6d  x%-2d  %s" % (tg,n,("voice ch %.5f MHz"%fr) if fr else "(freq: need iden-update)"))
-elif tsbk_ok:
+elif uniq:
     print("  → decoding live control content; no voice grant in this %ds window (grants need someone keyed up)" % int(SECS))
 else:
     print("  → no CRC-valid TSBKs this capture (marginal SNR); retry / longer capture / better antenna")

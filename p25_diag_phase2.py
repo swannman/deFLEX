@@ -39,31 +39,35 @@ if not vfreqs:
     print("no in-band voice grant captured this window (try again / longer capture)"); sys.exit(0)
 
 # ---- demod the most-recently-granted active voice channel ----
-TARG=np.array([np.pi/4,3*np.pi/4,-3*np.pi/4,-np.pi/4])     # pi/4-DQPSK phase transitions
-SYNC=np.array([(0x575D57F7FF>>(2*(19-i)))&3 for i in range(20)])
-def dqpsk_sync(y, fs, thr=17):
-    sps=fs/6000.0; spsr=int(round(sps))
-    rrc=firwin(int(8*sps)|1, 1.0/sps); yf=np.convolve(y, rrc, "same")
-    best=(0,None)
+# P25 dibit -> phase-change map (CQPSK/H-DQPSK): 00:+pi/4 01:+3pi/4 10:-pi/4 11:-3pi/4
+_DPHI={0:np.pi/4,1:3*np.pi/4,2:-np.pi/4,3:-3*np.pi/4}
+SYNC=[(0x575D57F7FF>>(2*(19-i)))&3 for i in range(20)]
+_E=np.exp(1j*np.array([_DPHI[d] for d in SYNC]))         # expected sync phasor sequence (len 20)
+def _rrc(beta,sps,span):
+    n=np.arange(-span*sps/2,span*sps/2+1); x=n/sps; h=np.zeros_like(x)
+    for i,v in enumerate(x):
+        if abs(v)<1e-8: h[i]=1-beta+4*beta/np.pi
+        elif beta>0 and abs(abs(v)-1/(4*beta))<1e-6:
+            h[i]=(beta/np.sqrt(2))*((1+2/np.pi)*np.sin(np.pi/(4*beta))+(1-2/np.pi)*np.cos(np.pi/(4*beta)))
+        else: h[i]=(np.sin(np.pi*v*(1-beta))+4*beta*v*np.cos(np.pi*v*(1+beta)))/(np.pi*v*(1-(4*beta*v)**2))
+    return h/np.sqrt(np.sum(h**2))
+def dqpsk_sync(y, fs):                                     # SOFT phasor matched-filter sync correlation
+    sps=fs/6000.0; spsr=int(round(sps)); yf=np.convolve(y,_rrc(0.2,sps,8),"same")
+    best=(0.0,None)
     for ph in range(spsr):
-        sym=yf[ph::spsr]
-        dph=np.angle(sym[1:]*np.conj(sym[:-1]))
-        cls=np.argmin(np.abs(((dph[:,None]-TARG[None,:]+np.pi)%(2*np.pi))-np.pi),axis=1)  # nearest transition
-        L=len(cls)-20
-        if L<=0: continue
-        for rel in range(4):                              # 4-fold labeling ambiguity
-            qq=(cls+rel)%4
-            match=np.zeros(L,int)
-            for j in range(20): match += (qq[j:j+L]==SYNC[j])
-            hits=np.where(match>=thr)[0]
-            if len(hits)>best[0]: best=(len(hits),(ph,rel,hits))
+        sym=yf[ph::spsr]; d=sym[1:]*np.conj(sym[:-1]); u=d/(np.abs(d)+1e-12)
+        for inv in (1,-1):                                # spectral-inversion ambiguity
+            uu=u if inv>0 else np.conj(u)
+            corr=np.abs(np.convolve(uu, np.conj(_E[::-1]), "valid"))/len(_E)
+            if len(corr) and np.max(corr)>best[0]:
+                pk=np.where(corr>0.75)[0]
+                best=(float(np.max(corr)),(ph,inv,pk))
     return best
 print()
-for tg,vf in vfreqs[::-1][:4]:                            # scan the most recent granted channels
+for tg,vf in vfreqs[::-1][:5]:                            # scan the most recent granted channels
     yv,fsv=ddc(vf, 48000.0, 14000.0); env=np.abs(yv)
     snr=10*np.log10(np.percentile(env,95)**2/(np.percentile(env,20)**2+1e-20))
-    hits,info=dqpsk_sync(yv,fsv)
-    msg="%d sync hits"%hits + ("" if not info else " (t%d rel%d)"%info[:2])
-    print("TG %-6d @ %.5f MHz: span %.1f dB; %s%s"%(tg,vf/1e6,snr,msg,
-          "  ✅ PHASE-2 SYNC ACQUIRED" if hits>=2 else ""))
-print("\n(>=2 hits on any channel = Phase-2 acquisition. Else: marginal simulcast SNR / call not active in window.)")
+    peak,info=dqpsk_sync(yv,fsv); npk=len(info[2]) if info else 0
+    print("TG %-6d @ %.5f MHz: span %.1f dB; sync corr peak %.2f, %d>0.75%s"%(
+        tg,vf/1e6,snr,peak,npk,"  ✅ PHASE-2 SYNC ACQUIRED" if npk>=2 else ""))
+print("\n(soft sync corr: 1.0 = perfect match; >=2 peaks>0.75 = Phase-2 acquisition.)")

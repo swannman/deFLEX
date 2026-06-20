@@ -6,10 +6,19 @@
 # channel->frequency table. No capture-then-process gaps. Ctrl-C to stop.
 #   python3 p25_receiver.py                 # PSERN Core CC, real-time
 #   python3 p25_receiver.py --minutes 10
-import os, sys, time, argparse, threading, queue
+import os, sys, time, argparse, threading, queue, json
 import numpy as np, uhd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import p25_core as P
+
+def load_iden(path):
+    try:
+        with open(path) as fh: return {int(k):tuple(v) for k,v in json.load(fh).items()}
+    except Exception: return {}
+def save_iden(path, iden):
+    try:
+        with open(path,"w") as fh: json.dump({str(k):list(v) for k,v in iden.items()}, fh)
+    except Exception as e: print("# iden save failed:",e, file=sys.stderr)
 
 def main():
     ap=argparse.ArgumentParser(description="real-time P25 control-channel receiver")
@@ -18,6 +27,8 @@ def main():
     ap.add_argument("--rate",type=float,default=1.2e6)
     ap.add_argument("--minutes",type=float,default=0, help="run time; 0 = until Ctrl-C")
     ap.add_argument("--dedup",type=float,default=15.0)
+    ap.add_argument("--idenfile",default=os.path.join(os.path.dirname(os.path.abspath(__file__)),"p25_iden.json"),
+                    help="persisted iden->freq band-plan table (loaded on start, saved when learned)")
     a=ap.parse_args()
     rate=a.rate; shift=0.30e6; cen=a.freq-shift
     usrp=uhd.usrp.MultiUSRP("type=b200")
@@ -31,6 +42,8 @@ def main():
         print("%s  🎙  GRANT  TG %-6d  %s%s" % (time.strftime("%H:%M:%S"), tg, where,
               ("  src %d"%src) if src else ""), flush=True)
     stream=P.P25Stream(rate, fc=a.freq, shift=shift, on_grant=on_grant, dedup_s=a.dedup)
+    stream.iden.update(load_iden(a.idenfile)); _iden_n=len(stream.iden)
+    if stream.iden: print("# seeded %d iden(s) from %s"%(_iden_n,a.idenfile), flush=True)
 
     # reader thread: drain the SDR into a drop-oldest queue (decouples recv from decode latency)
     q=queue.Queue(maxsize=80); stop=threading.Event(); ov=[0]; drop=[0]
@@ -66,6 +79,11 @@ def main():
                 except queue.Empty: break
             stream.feed(np.concatenate(chunks))
             now=time.time()
+            if len(stream.iden)>_iden_n:                      # learned a new IDEN_UP -> persist it
+                _iden_n=len(stream.iden); save_iden(a.idenfile, stream.iden)
+                print("%s  📡 IDEN learned: %s  (saved %s)" % (time.strftime("%H:%M:%S"),
+                      {i:"base %.4f MHz / %d Hz"%(b*5/1e6,sp*125) for i,(b,sp) in stream.iden.items()},
+                      a.idenfile), flush=True)
             if now-last>=8:
                 last=now; r=stream.last_window; s=stream.stats
                 lk="lock@%s"%stream.status_phase if stream.status_phase is not None else "acq"

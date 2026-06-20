@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# p25_live.py -- REAL-TIME streaming P25 capture. A dedicated reader PROCESS streams the 2-channel
+# wideband off the B210 into a shared-memory ring buffer (its own interpreter => the SDR is never
+# starved by decode work). In the main process, a control-decode thread tracks every active
+# voice/data call from the control channel (using the service-option ENCRYPTION bit to skip ciphered
+# voice for free) and, when a call ends, grabber threads DDC that call's channel (both antennas) out
+# of the ring and write a spool file tagged with its capture timestamp. Heavy decode/transcription
+# is done by p25_live_proc.py draining the spool -- decoupled so this layer never drops anything and
+# an unbounded backlog absorbs bursts. Emits capture metrics (ring fill, active calls, spool depth).
+import os, sys, time, json, threading, queue, glob, numpy as np
+import multiprocessing as mp
+from multiprocessing import shared_memory
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from scipy.signal import firwin, upfirdn
+import p25_core as P, p25_tsbk as TB
+import uhd
+
+RATE=4.8e6; CEN=852.7e6; CTRL=854.28750e6; GAIN=float(os.environ.get("P25_GAIN","32"))
+RING_S=60.0; SPOOL=os.path.expanduser("~/p25spool"); CALL_END_S=2.5; FS=48000.0
+os.makedirs(SPOOL, exist_ok=True)
+
+def reader_proc(shm_name, N, wpos, stop_val):
+    shm=shared_memory.SharedMemory(name=shm_name); buf=np.ndarray((2,N),np.complex64,buffer=shm.buf)
+    u=uhd.usrp.MultiUSRP("type=b200")
+    for c in (0,1): u.set_rx_antenna("RX2",c); u.set_rx_rate(RATE,c); u.set_rx_gain(GAIN,c)
+    try: tr=uhd.types.TuneRequest(CEN)
+    except AttributeError: tr=uhd.libpyuhd.types.tune_request(CEN)
+    for c in (0,1): u.set_rx_freq(tr,c)
+    sa=uhd.usrp.StreamArgs("fc32","sc16"); sa.channels=[0,1]; sa.args="num_recv_frames=8000"
+    rx=u.get_rx_stream(sa); md=uhd.types.RXMetadata(); nb=int(RATE*0.1); bb=np.zeros((2,nb),np.complex64)
+    cmd=uhd.types.StreamCMD(uhd.types.StreamMode.start_cont); cmd.stream_now=False
+    cmd.time_spec=u.get_time_now()+uhd.types.TimeSpec(0.1); rx.issue_stream_cmd(cmd)
+    while not stop_val.value:
+        n=rx.recv(bb,md,1.0)
+        if md.error_code!=uhd.types.RXMetadataErrorCode.none or n==0: continue
+        i=wpos.value % N
+        if i+n<=N: buf[:,i:i+n]=bb[:,:n]
+        else: k=N-i; buf[:,i:]=bb[:,:k]; buf[:,:n-k]=bb[:,k:n]
+        wpos.value+=n
+    rx.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
+
+class SharedRing:
+    def __init__(self, buf, N, wpos): self.b=buf; self.N=N; self.wpos=wpos
+    def pos(self): return self.wpos.value
+    def read(self, a, b):
+        w=self.wpos.value
+        if a<w-self.N or b>w or a>=b: return None
+        ia=a%self.N; ib=b%self.N
+        return self.b[:,ia:ib].copy() if ia<ib else np.concatenate([self.b[:,ia:],self.b[:,:ib]],axis=1)
+
+def log_event(d):
+    with open(os.path.expanduser("~/p25_live_events.jsonl"),"a") as fh: fh.write(json.dumps(d)+"\n")
+    print("EVENT",json.dumps(d),flush=True)
+
+def main():
+    import argparse
+    ap=argparse.ArgumentParser(); ap.add_argument("--minutes",type=float,default=0); a=ap.parse_args()
+    N=int(RING_S*RATE); shm=shared_memory.SharedMemory(create=True,size=2*N*8)
+    buf=np.ndarray((2,N),np.complex64,buffer=shm.buf)
+    wpos=mp.Value('Q',0); stop_val=mp.Value('b',0)
+    rp=mp.Process(target=reader_proc,args=(shm.name,N,wpos,stop_val),daemon=True); rp.start()
+    ring=SharedRing(buf,N,wpos); stop=threading.Event(); drop=[0]
+    try: iden={int(k):tuple(v) for k,v in json.load(open(os.path.expanduser("~/p25_iden.json"))).items()}
+    except Exception: iden={}
+
+    grabq=queue.Queue()
+    def grabber():
+        ctaps=firwin(1201,12000.0/(RATE/2)).astype(np.float32); dec=int(round(RATE/FS))
+        while not stop.is_set():
+            try: job=grabq.get(timeout=0.5)
+            except queue.Empty: continue
+            kind,tg,freq,enc,a0,b0,t_cap=job; iq=ring.read(a0,b0)
+            if iq is None: drop[0]+=1; continue
+            n=np.arange(iq.shape[1]); sh=np.exp(-2j*np.pi*(freq-CEN)*n/RATE).astype(np.complex64)
+            ys=[upfirdn(ctaps,(iq[c]*sh),1,dec).astype(np.complex64) for c in range(2)]
+            M=min(len(y) for y in ys)
+            fn="%s/%s_TG%d_%.4f_%d.npz"%(SPOOL,kind,tg,freq/1e6,int(t_cap))
+            np.savez(fn,ch0=ys[0][:M],ch1=ys[1][:M],meta=json.dumps(
+                {"kind":kind,"tg":tg,"freq_hz":freq,"enc":enc,"capture_time":t_cap,"fs":FS,"dur_s":M/FS}))
+    for _ in range(4): threading.Thread(target=grabber,daemon=True).start()
+
+    active={}
+    def control():
+        ctaps=firwin(1201,12000.0/(RATE/2)).astype(np.float32); win=int(2.0*RATE); dec=int(round(RATE/FS))
+        last_proc=0; sp=[None]
+        while not stop.is_set():
+            w=ring.pos()
+            if w-last_proc<int(1.0*RATE): time.sleep(0.2); continue
+            a=max(0,w-win); iq=ring.read(a,w)
+            if iq is None: time.sleep(0.2); continue
+            last_proc=w
+            nn=np.arange(iq.shape[1]); yc=upfirdn(ctaps,(iq[0]*np.exp(-2j*np.pi*(CTRL-CEN)*nn/RATE)),1,dec)
+            res=P.process(yc.astype(np.complex64),FS,fc=CTRL,status_phase=sp[0]); iden.update(res.get("iden",{}))
+            if sp[0] is None and res.get("nac")==0x3A5 and res.get("n_bch_valid",0)>=2: sp[0]=res.get("status_phase")
+            for blk in res.get("tsbk_blocks",[]):
+                e=TB.parse(blk); k=e.get("kind")
+                if k in ("grant","grant_upd") and e.get("tg") and e.get("ch"):
+                    fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
+                    if not fr or not 850.0<fr<856.0: continue
+                    fhz=round(fr*1e6); enc=bool(e.get("encrypted"))
+                    if e.get("emergency"): log_event({"t":time.strftime("%H:%M:%S"),"EMERGENCY":True,"tg":e["tg"],"unit":e.get("unit")})
+                    if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":e["tg"],"enc":enc,"kind":"voice","t_start":time.time()}
+                    else: active[fhz]["last_idx"]=w; active[fhz]["enc"]|=enc
+                elif k in ("data_ch","data_grant") and e.get("ch"):
+                    fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
+                    if fr and 850.0<fr<856.0:
+                        fhz=round(fr*1e6)
+                        if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":0,"enc":False,"kind":"data","t_start":time.time()}
+                        else: active[fhz]["last_idx"]=w
+            end=int(CALL_END_S*RATE)
+            for fhz in list(active):
+                c=active[fhz]
+                if w-c["last_idx"]>end:
+                    if not (c["kind"]=="voice" and c["enc"]):
+                        grabq.put((c["kind"],c["tg"],fhz,c["enc"],max(c["start_idx"]-int(0.3*RATE),0),
+                                   min(c["last_idx"]+int(0.5*RATE),ring.pos()),c["t_start"]))
+                    del active[fhz]
+    threading.Thread(target=control,daemon=True).start()
+
+    t0=time.time(); print("# p25_live: 2-ch %.1f MHz @ %.4f, ring %.0fs, spool %s"%(RATE/1e6,CEN/1e6,RING_S,SPOOL),flush=True)
+    try:
+        while a.minutes==0 or time.time()-t0<a.minutes*60:
+            time.sleep(5)
+            sp=glob.glob(SPOOL+"/*.npz"); ages=[time.time()-os.path.getmtime(f) for f in sp]
+            m={"t":time.strftime("%H:%M:%S"),"ring_fill":round(min(1.0,ring.pos()/N),2),"active_calls":len(active),
+               "spool_depth":len(sp),"spool_oldest_s":round(max(ages),1) if ages else 0,"drops":drop[0],"grab_q":grabq.qsize()}
+            json.dump(m,open(os.path.expanduser("~/p25_live_metrics.json"),"w"))
+            print("%s METRICS active=%d spool=%d oldest=%ss grabq=%d drops=%d ringfill=%.2f"%(
+                m["t"],m["active_calls"],m["spool_depth"],m["spool_oldest_s"],m["grab_q"],m["drops"],m["ring_fill"]),flush=True)
+    except KeyboardInterrupt: pass
+    stop.set(); stop_val.value=1; time.sleep(1); rp.terminate(); shm.close(); shm.unlink()
+
+if __name__=="__main__": main()

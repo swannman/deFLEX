@@ -47,7 +47,8 @@ def worker(wid):
                  "tg":meta["tg"],"src":meta.get("src"),"label":TG.label(meta["tg"]),"svc":TG.svc(meta["tg"]),
                  "freq_mhz":round(meta["freq_hz"]/1e6,4),"dur_s":round(meta["dur_s"],1),"latency_s":round(lat,1)}
             if meta["kind"]=="voice":
-                nsub=A.emit_baseband_div(ch0, ch1, sf)   # 2-antenna per-burst diversity + silence-fill
+                nsub,dq=A.emit_baseband_div(ch0, ch1, sf)   # 2-antenna per-burst diversity + silence-fill
+                res["dq"]=dq                                 # objective digital decode quality (no Whisper)
                 if nsub>=5:
                     subprocess.run([VOCODE,sf,raw,"0.096"],stderr=subprocess.DEVNULL,timeout=120)
                     pcm=np.fromfile(raw,np.int16)

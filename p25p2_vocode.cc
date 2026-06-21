@@ -1,46 +1,36 @@
-// Standalone P25 Phase-2 AMBE+2 vocoder harness (runs on p340 against op25's prebuilt objects).
-// flexdec does the hard part op25 cannot -- acquire/demod the B210 clone, track the superframe,
-// and descramble each voice subframe (p25p2_audio.py emits a stream of 36-dibit AMBE subframes).
-// This harness runs op25's process_vcw (Golay/m1 FEC) + mbelib AMBE+2 synthesis with the
-// TIA-102.BABA error-rate gate (ER<=0.096) and frame-repeat, writing int16 8 kHz mono PCM.
-// The patent-encumbered AMBE+2 codec is the one reuse point; everything upstream is from scratch.
+// P25 Phase-2 AMBE+2 voice synthesis: reads emit_baseband's 36-dibit subframe stream -> op25
+// p25p2_vf.process_vcw (AMBE FEC) -> mbe_dequantizeAmbe2250Parms -> mbelib mbe_synthesizeSpeech
+// (uvquality=3) -> 8 kHz PCM. ER-gate mutes frames with errs.ER>0.096.
 //
-// Build on p340:
+// Synthesizer choice (validated by A/B 2026-06-21): mbelib mbe_synthesizeSpeech @ uvquality=3 beats
+// op25's software_imbe_decoder.decode_tap (less "underwater"); uvq3 smoother than uvq64. This is the
+// open-source ceiling -- genuine DVSI AMBE+2 quality needs a hardware dongle (ThumbDV/DV3000).
+//
+// Build (-> /tmp/p25vocode, what p25_live_proc.py VOCODE invokes; /tmp is ephemeral so rebuild on boot):
 //   LIB=~/op25/op25/gr-op25_repeater/lib
-//   OBJ=~/op25/build/op25/gr-op25_repeater/lib/CMakeFiles/gnuradio-op25_repeater.dir
+//   OBJ=$(dirname $(find ~/op25/build -name mbelib.c.o | head -1))
 //   g++ -O2 -I$LIB -o /tmp/p25vocode p25p2_vocode.cc \
-//     $OBJ/p25p2_vf.cc.o $OBJ/mbelib.c.o $OBJ/software_imbe_decoder.cc.o \
-//     $OBJ/imbe_decoder.cc.o $OBJ/ambe.c.o $OBJ/golay2087.cc.o $OBJ/rs.cc.o \
-//     ~/op25/build/op25/gr-op25_repeater/lib/imbe_vocoder/libimbe_vocoder.a -lm
-//   /tmp/p25vocode subframes.bin out.raw [ER_threshold]
-#include <cstdio>
+//     $OBJ/p25p2_vf.cc.o $OBJ/mbelib.c.o $OBJ/ambe.c.o $OBJ/golay2087.cc.o $OBJ/rs.cc.o -lm
 #include <cstdint>
-#include <cstdlib>
 #include "p25p2_vf.h"
-#include "software_imbe_decoder.h"
 #include "mbelib.h"
 #include "ambe.h"
 int main(int argc,char**argv){
-  double ERthr = (argc>3) ? atof(argv[3]) : 0.096;
+  int uvq=3; if(argc>3){int u=atoi(argv[3]); if(u>=1&&u<=64) uvq=u;}
   FILE*fi=fopen(argv[1],"rb"); FILE*fo=fopen(argv[2],"wb");
   uint32_t n=0; if(fread(&n,4,1,fi)!=1) return 1;
-  p25p2_vf vf; software_imbe_decoder dec;
-  mbe_parms cur,prev,enh; mbe_errs errs;
-  mbe_initMbeParms(&cur,&prev,&enh);
-  int mbe_err_cnt=0; long emitted=0,muted=0;
+  p25p2_vf vf; mbe_parms cur,prev,enh; mbe_errs errs; mbe_initMbeParms(&cur,&prev,&enh);
+  int ecnt=0; long emit=0,mute=0; short out[160];
   for(uint32_t i=0;i<n;i++){
     uint8_t dib[36]; if(fread(dib,1,36,fi)!=36) break;
     int b[9],U[4]; vf.process_vcw(&errs,dib,b,U);
     int rc=mbe_dequantizeAmbe2250Parms(&cur,&prev,&errs,b);
-    if(rc!=0){ if(++mbe_err_cnt<4){ mbe_useLastMbeParms(&cur,&prev); rc=0; } } else mbe_err_cnt=0;
-    audio_samples*s=0;
-    if(rc==0 && errs.ER<=ERthr){
-      int K=12; if(cur.L<=36) K=int((cur.L+2.0f)/3.0f);
-      dec.decode_tap(cur.L,K,cur.w0,&cur.Vl[1],&cur.Ml[1]); s=dec.audio(); emitted++;
-    } else muted++;
-    for(int k=0;k<160;k++){ int16_t v=0; if(s&&!s->empty()){ v=(int16_t)s->front(); s->pop_front(); } fwrite(&v,2,1,fo); }
-    mbe_moveMbeParms(&cur,&prev); mbe_moveMbeParms(&cur,&enh);
+    if(rc!=0){ if(++ecnt<4){ mbe_useLastMbeParms(&cur,&prev); rc=0; } } else ecnt=0;
+    if(rc==0 && errs.ER<=0.096){ mbe_synthesizeSpeech(out,&cur,&prev,uvq); emit++; }
+    else { mbe_synthesizeSilence(out); mute++; }
+    fwrite(out,2,160,fo);
+    mbe_moveMbeParms(&cur,&prev);
   }
-  fprintf(stderr,"vocoded %u subframes: %ld synth, %ld muted (ER<=%.3f), %.1fs PCM\n",n,emitted,muted,ERthr,n*0.02);
+  fprintf(stderr,"mbelib-synth (uvq=%d): %u subs, %ld synth %ld mute\n",uvq,n,emit,mute);
   return 0;
 }

@@ -11,11 +11,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scipy.signal import resample_poly
 import p25p2_voice as V, p25p2_track as T, p25p2_audio as A, p25p2_mrc as MR
 import p25_data as D, p25_pdu as PDU, p25_tg as TG
+import p25_vocoder_abc as ABC
 
 SPOOL=os.path.expanduser("~/p25spool"); RESULTS=os.path.expanduser("~/p25_live_results.jsonl")
 ARCH=os.path.expanduser(os.environ.get("P25_ARCHIVE","~/p25_realaudio"))
 from scipy.io import wavfile as _wav
-VOCODE="/tmp/p25vocode"; HERE=os.path.dirname(os.path.abspath(__file__))
+VOCODE="/tmp/p25vocode"; MD380="/tmp/p25_md380_native"; HERE=os.path.dirname(os.path.abspath(__file__))
+# Vocoder: "md380" = genuine DVSI firmware via native libunicorn host (A/B/C winner 2026-06-21);
+# "mbelib" = open-source fallback. md380 needs /tmp/p25_md380_native (built by p25_startup.sh).
+VOCODER=os.environ.get("P25_VOCODER","md380")
 
 def transcribe(model, pcm_i16):
     if pcm_i16.size<8000: return ""                       # <1s -> skip
@@ -31,7 +35,7 @@ def worker(wid):
     from faster_whisper import WhisperModel
     mdl=os.environ.get("P25_WHISPER_MODEL","medium.en")   # base.en->medium.en: clear quality win, backlog absorbs the cost
     model=WhisperModel(mdl, device="cpu", compute_type="int8", cpu_threads=4)
-    sf="/tmp/sf%d.bin"%wid; raw="/tmp/pcm%d.raw"%wid
+    sf="/tmp/sf%d.bin"%wid; raw="/tmp/pcm%d.raw"%wid; amb="/tmp/amb%d.amb"%wid
     while True:
         files=glob.glob(SPOOL+"/*.npz")
         if not files: time.sleep(0.5); continue
@@ -50,8 +54,14 @@ def worker(wid):
                 nsub,dq=A.emit_baseband_div(ch0, ch1, sf)   # 2-antenna per-burst diversity + silence-fill
                 res["dq"]=dq                                 # objective digital decode quality (no Whisper)
                 if nsub>=5:
-                    subprocess.run([VOCODE,sf,raw,"0.096"],stderr=subprocess.DEVNULL,timeout=120)
-                    pcm=np.fromfile(raw,np.int16)
+                    if VOCODER=="md380" and os.path.exists(MD380):
+                        sil=ABC.subframes_to_amb(sf,amb)          # 36-dibit -> 49-bit .amb + silence indices
+                        subprocess.run([MD380,amb,raw],stderr=subprocess.DEVNULL,timeout=120)
+                        pcm=np.fromfile(raw,np.int16)
+                        for fi in sil: pcm[fi*160:(fi+1)*160]=0   # md380 has no ER-gate: mute faded-burst fills
+                    else:
+                        subprocess.run([VOCODE,sf,raw,"0.096"],stderr=subprocess.DEVNULL,timeout=120)
+                        pcm=np.fromfile(raw,np.int16)
                     res["frames"]=nsub; res["transcript"]=transcribe(model,pcm)
                     if ARCH and pcm.size>=8000:
                         try:

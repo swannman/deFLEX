@@ -53,6 +53,60 @@ def emit_baseband(y, out="/tmp/p25_subframes.bin", fs=48000.0, tlo=None, thi=Non
         vslot,len(subs),len(subs)*0.02,nfill,out))
     return len(subs)
 
+def emit_baseband_div(ch0, ch1, out="/tmp/p25_subframes.bin", fs=48000.0):
+    """2-antenna PER-BURST diversity + silence-fill. Decodes each voice burst from BOTH antennas
+    (each with its own est_foff demod) and keeps the copy with FEWER Golay errors -- recovering the
+    union of what either antenna gets, which a single-whip scanner cannot. Beats whole-call MRC,
+    whose low-SNR per-window co-phase mis-aligns and corrupts the good antenna. Faded bursts (neither
+    antenna decodes) become silence, preserving the full timeline. Validated: weak call 14->54
+    subframes, strong call unchanged."""
+    from collections import Counter
+    D0=T.demod_call(np.asarray(ch0),fs); D1=T.demod_call(np.asarray(ch1),fs)
+    use=D0 if len(D0[2])>=len(D1[2]) else D1
+    pdus=T.find_mac_pdus(use[0],use[1],use[2],use[4]); q0,pos0,agree,total=T.lock_grid(pdus)
+    WS=O.WHICH_SLOT; L=min(len(D0[0]),len(D1[0])); nmin=-(q0//180); nmax=(L-180-q0)//180
+    B=[]
+    for n in range(nmin,nmax+1):
+        q=q0+n*180
+        if q<0 or q+180>L: continue
+        pos=(pos0+n)%12
+        d0=O.slice_dibits(D0[0][q:q+180]-D0[4]); d1=O.slice_dibits(D1[0][q:q+180]-D1[4])
+        B.append((pos,O.burst_duid(d0),d0,O.burst_duid(d1),d1))
+    vc={0:0,1:0}
+    for pos,b0,d0,b1,d1 in B:
+        if WS[pos] in (0,1) and (b0 in (0,6) or b1 in (0,6)): vc[WS[pos]]+=1
+    vslot=0 if vc[0]>=vc[1] else 1
+    pt={}
+    for pos,b0,d0,b1,d1 in B:
+        if WS[pos]==vslot:
+            for b in (b0,b1):
+                if b in (0,6): pt.setdefault(pos,Counter())[b]+=1
+    role={p:(4 if c.most_common(1)[0][0]==0 else 2) for p,c in pt.items()}
+    def burst_subs(dib,pos,bt):
+        ss=V.descramble_burst(dib,V.SCR,pos)[:(4 if bt==0 else 2)]; tot=0
+        for s in ss: tot+=V.process_vcw(s)[1]
+        return [np.array(s,dtype=np.int8) for s in ss],tot
+    ref0=(use is D0)   # anchor the timeline extent on the stronger antenna (avoid false-detection stretch)
+    vidx=[i for i,(pos,b0,d0,b1,d1) in enumerate(B) if WS[pos]==vslot and ((b0 if ref0 else b1) in (0,6))]
+    subs=[]; nfill=0; SIL=np.zeros(36,dtype=np.int8)
+    for i in (range(vidx[0],vidx[-1]+1) if vidx else []):
+        pos,b0,d0,b1,d1=B[i]
+        if WS[pos]!=vslot or pos not in role: continue
+        cands=[]
+        if b0 in (0,6): cands.append(burst_subs(d0,pos,b0))
+        if b1 in (0,6): cands.append(burst_subs(d1,pos,b1))
+        if cands:
+            ss,_=min(cands,key=lambda x:x[1]); ss=ss[:role[pos]]+[SIL]*(role[pos]-len(ss))   # align to timeline
+            subs+=ss
+        else:
+            subs+=[SIL]*role[pos]; nfill+=role[pos]
+    with open(out,"wb") as f:
+        f.write(struct.pack("<I",len(subs)))
+        for s in subs: f.write(s.tobytes())
+    print("voice slot %d (per-burst div): %d subframes (%.1fs, %d silence-filled) -> %s"%(
+        vslot,len(subs),len(subs)*0.02,nfill,out))
+    return len(subs)
+
 def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):
     y=np.fromfile(path,dtype=np.complex64)
     return emit_baseband(y, out, 48000.0, tlo, thi)

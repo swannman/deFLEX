@@ -7,7 +7,7 @@
 import os,sys,json,time,base64,urllib.request,numpy as np
 RES=os.path.expanduser("~/p25_live_results.jsonl"); GR=os.path.expanduser("~/p25_live_grants.jsonl")
 ARCH=os.path.expanduser("~/p25_realaudio"); CAP=os.path.expanduser("~/p25_24h/capture.log")
-URL=os.environ.get("GRAFANA_GRAPHITE_URL"); KEY=os.environ.get("GRAFANA_API_KEY"); PFX="p25.psern"
+PFX="p25.psern"
 def tail(path,n=4000):
     try:
         with open(path,errors="replace") as f: return f.readlines()[-n:]
@@ -37,14 +37,20 @@ def metrics():
             except Exception: pass
     return m
 def push(m):
-    if not URL or not KEY:
-        print("(dry-run; set GRAFANA_GRAPHITE_URL + GRAFANA_API_KEY to push)"); 
-        for k,v in sorted(m.items()): print("  %s.%s = %.3f"%(PFX,k,v)); 
+    # OTLP HTTP/JSON to Grafana Cloud Prometheus (same path as the lora-sensor project).
+    URL=os.environ.get("GRAFANA_OTLP_URL"); IID=os.environ.get("GRAFANA_INSTANCE_ID"); TOK=os.environ.get("GRAFANA_API_TOKEN")
+    if not (URL and IID and TOK):
+        print("(dry-run; set GRAFANA_OTLP_URL/GRAFANA_INSTANCE_ID/GRAFANA_API_TOKEN to push)")
+        for k,v in sorted(m.items()): print("  p25_%s = %.3f"%(k.replace(".","_"),v))
         return
-    ts=int(time.time()); body=json.dumps([{"name":"%s.%s"%(PFX,k),"value":v,"interval":30,"time":ts} for k,v in m.items()]).encode()
-    req=urllib.request.Request(URL,data=body,headers={"Content-Type":"application/json",
-        "Authorization":"Basic "+base64.b64encode(KEY.encode()).decode()})
-    with urllib.request.urlopen(req,timeout=15) as r: print("pushed %d metrics -> %s"%(len(m),r.status))
+    ns=str(int(time.time())*1000000000)
+    mets=[{"name":"p25_"+k.replace(".","_"),"gauge":{"dataPoints":[{"asDouble":float(v),"timeUnixNano":ns}]}} for k,v in m.items()]
+    doc={"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"p25-psern"}}]},
+         "scopeMetrics":[{"scope":{"name":PFX},"metrics":mets}]}]}
+    auth=base64.b64encode(("%s:%s"%(IID,TOK)).encode()).decode()
+    req=urllib.request.Request(URL,data=json.dumps(doc).encode(),
+        headers={"Content-Type":"application/json","Authorization":"Basic "+auth})
+    with urllib.request.urlopen(req,timeout=20) as r: print("pushed %d metrics OTLP -> %s"%(len(m),r.status))
 if __name__=="__main__":
     m=metrics()
     with open(os.path.expanduser("~/p25_metrics.jsonl"),"a") as f:   # local time-series (Grafana-independent)

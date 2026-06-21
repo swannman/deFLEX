@@ -10,34 +10,47 @@ import p25p2_voice as V
 import p25p2_track as T
 
 def emit_baseband(y, out="/tmp/p25_subframes.bin", fs=48000.0, tlo=None, thi=None):
-    """Emit the voice slot's time-ordered 36-dibit AMBE subframes from a baseband array."""
+    """Emit the voice slot's time-ordered AMBE subframes, FILLING faded bursts with silence so the
+    audio preserves the FULL transmission timeline -- a faded burst becomes silence in its own slot
+    rather than a deleted gap that collapses the duration (and the temporal continuity ASR needs).
+    Self-calibrates the 4V/2V superframe pattern per call from the decoded bursts; clean calls are
+    byte-identical to before (no spurious fill), and only INTERNAL gaps (between the first and last
+    decoded voice burst) are filled -- leading/trailing idle is trimmed."""
+    from collections import Counter
     dphi,cc,pk,mag,th,foff=T.demod_call(y,fs)
     pdus=T.find_mac_pdus(dphi,cc,pk,th); q0,pos0,agree,total=T.lock_grid(pdus)
-    # which slot carries voice? the slot with the most 4V/2V bursts
     WS=O.WHICH_SLOT; nmin=-(q0//180); nmax=(len(dphi)-180-q0)//180
-    vc={0:0,1:0}
+    bursts=[]   # (q, pos-in-superframe, burst_type, dibits)
     for n in range(nmin,nmax+1):
         q=q0+n*180
         if q<0 or q+180>len(dphi): continue
-        if O.burst_duid(O.slice_dibits(dphi[q:q+180]-th)) in (0,6): vc[WS[(pos0+n)%12]]+=1
+        pos=(pos0+n)%12; dib=O.slice_dibits(dphi[q:q+180]-th)
+        bursts.append((q,pos,O.burst_duid(dib),dib))
+    vc={0:0,1:0}
+    for q,pos,bt,dib in bursts:
+        if bt in (0,6) and WS[pos] in (0,1): vc[WS[pos]]+=1
     vslot=0 if vc[0]>=vc[1] else 1
-    subs=[]
-    for n in range(nmin,nmax+1):
-        q=q0+n*180; t=q/6000.0   # dphi is at the 6000 sym/s symbol rate, not fs
-        if q<0 or q+180>len(dphi): continue
-        if tlo is not None and not (tlo<=t<thi): continue
-        pos=(pos0+n)%12
-        if WS[pos]!=vslot: continue
-        dib=O.slice_dibits(dphi[q:q+180]-th); bt=O.burst_duid(dib)
-        if bt not in (0,6): continue
-        nsf=4 if bt==0 else 2
-        for s in V.descramble_burst(dib,V.SCR,pos)[:nsf]:
-            subs.append(np.array(s,dtype=np.int8))
+    # self-calibrate each voice-slot position's role (4V->4 / 2V->2 subframes) by majority decode
+    postype={}
+    for q,pos,bt,dib in bursts:
+        if WS[pos]==vslot and bt in (0,6): postype.setdefault(pos,Counter())[bt]+=1
+    role={pos:(4 if c.most_common(1)[0][0]==0 else 2) for pos,c in postype.items()}
+    vidx=[i for i,(q,pos,bt,dib) in enumerate(bursts) if bt in (0,6) and WS[pos]==vslot]
+    subs=[]; nfill=0; SIL=np.zeros(36,dtype=np.int8)
+    for i in (range(vidx[0],vidx[-1]+1) if vidx else []):
+        q,pos,bt,dib=bursts[i]
+        if WS[pos]!=vslot or pos not in role: continue   # skip signaling (SACCH/FACCH-only) positions
+        if tlo is not None and not (tlo<=q/6000.0<thi): continue
+        if bt in (0,6):
+            for s in V.descramble_burst(dib,V.SCR,pos)[:(4 if bt==0 else 2)]:
+                subs.append(np.array(s,dtype=np.int8))
+        else:
+            subs+=[SIL]*role[pos]; nfill+=role[pos]   # faded voice burst -> silence, preserve timeline
     with open(out,"wb") as f:
         f.write(struct.pack("<I",len(subs)))
         for s in subs: f.write(s.tobytes())
-    print("voice slot %d (%d/%d voice bursts); emitted %d AMBE subframes (%.1fs audio) -> %s"%(
-        vslot,vc[vslot],sum(vc.values()),len(subs),len(subs)*0.02,out))
+    print("voice slot %d: %d subframes (%.1fs, %d silence-filled) -> %s"%(
+        vslot,len(subs),len(subs)*0.02,nfill,out))
     return len(subs)
 
 def emit(path, out="/tmp/p25_subframes.bin", tlo=None, thi=None):

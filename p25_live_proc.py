@@ -13,6 +13,8 @@ import p25p2_voice as V, p25p2_track as T, p25p2_audio as A, p25p2_mrc as MR
 import p25_data as D, p25_pdu as PDU, p25_tg as TG
 
 SPOOL=os.path.expanduser("~/p25spool"); RESULTS=os.path.expanduser("~/p25_live_results.jsonl")
+ARCH=os.path.expanduser(os.environ.get("P25_ARCHIVE","~/p25_realaudio"))
+from scipy.io import wavfile as _wav
 VOCODE="/tmp/p25vocode"; HERE=os.path.dirname(os.path.abspath(__file__))
 
 def transcribe(model, pcm_i16):
@@ -33,7 +35,8 @@ def worker(wid):
     while True:
         files=glob.glob(SPOOL+"/*.npz")
         if not files: time.sleep(0.5); continue
-        f=min(files, key=lambda p: os.path.getmtime(p))   # oldest-first (FIFO)
+        try: f=min(files, key=lambda p: os.path.getmtime(p))   # oldest-first (FIFO)
+        except (OSError, ValueError): continue                 # file vanished mid-scan -> retry
         fp=f+".p%d"%wid
         try: os.rename(f, fp)
         except OSError: continue                           # another worker grabbed it
@@ -41,7 +44,7 @@ def worker(wid):
             d=np.load(fp, allow_pickle=True); meta=json.loads(str(d["meta"]))
             lat=time.time()-meta["capture_time"]; ch0=d["ch0"]; ch1=d["ch1"]
             res={"t":time.strftime("%H:%M:%S"),"capture_epoch":meta["capture_time"],"kind":meta["kind"],
-                 "tg":meta["tg"],"label":TG.label(meta["tg"]),"svc":TG.svc(meta["tg"]),
+                 "tg":meta["tg"],"src":meta.get("src"),"label":TG.label(meta["tg"]),"svc":TG.svc(meta["tg"]),
                  "freq_mhz":round(meta["freq_hz"]/1e6,4),"dur_s":round(meta["dur_s"],1),"latency_s":round(lat,1)}
             if meta["kind"]=="voice":
                 comb,_=MR.mrc([ch0,ch1])
@@ -50,6 +53,17 @@ def worker(wid):
                     subprocess.run([VOCODE,sf,raw,"0.096"],stderr=subprocess.DEVNULL,timeout=120)
                     pcm=np.fromfile(raw,np.int16)
                     res["frames"]=nsub; res["transcript"]=transcribe(model,pcm)
+                    if ARCH and pcm.size>=8000:
+                        try:
+                            os.makedirs(ARCH,exist_ok=True)
+                            x16=resample_poly(pcm.astype(np.float32)/32768.0,2,1)
+                            wp="%s/clip_%d_tg%d.wav"%(ARCH,int(meta["capture_time"]),meta["tg"])
+                            _wav.write(wp,16000,(np.clip(x16,-1,1)*32767).astype(np.int16))
+                            with open(ARCH+"/manifest.jsonl","a") as _mf:
+                                _mf.write(json.dumps({"audio":wp,"tg":meta["tg"],"src":meta.get("src"),
+                                    "label":res["label"],"svc":res["svc"],"dur_s":res["dur_s"],
+                                    "capture_epoch":meta["capture_time"],"stock":res["transcript"]})+"\n")
+                        except Exception: pass
                 else: res["transcript"]=""; res["note"]="no_voice"
             else:  # data
                 pdus=[]

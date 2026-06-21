@@ -5,7 +5,7 @@
 # (base frozen), teacher-forced cross-entropy on the text+eot tokens. Saves LoRA weights -> merge +
 # convert to CTranslate2 for p340's faster-whisper, or run in MLX on the Mac.
 #   /tmp/whisper-venv/bin/python train_lora_mlx.py <manifest.jsonl> <out.npz> [epochs] [lr] [rank]
-import sys, json, math, time, random
+import sys, os, json, math, time, random
 import numpy as np, soundfile as sf
 import mlx.core as mx, mlx.nn as nn, mlx.optimizers as optim
 from mlx_whisper.load_models import load_model
@@ -64,6 +64,9 @@ def main():
         return (ce*lmask).sum()/mx.maximum(lmask.sum(),1.0)
     lag=nn.value_and_grad(model, loss_fn)
     opt=optim.AdamW(learning_rate=LR)
+    CKPT=int(os.environ.get("CKPT_EVERY","3000"))   # crash-safety for long unattended runs
+    def save(path):
+        np.savez(path, **{k:np.array(v) for k,v in lora_params(model).items()})
     t0=time.time(); step=0; run=0.0
     for ep in range(EP):
         random.shuffle(items)
@@ -81,7 +84,9 @@ def main():
             run+=float(loss); step+=1
             if step%50==0:
                 print("ep%d step%d loss %.3f (%.1f clips/s)"%(ep,step,run/50,step/(time.time()-t0)),flush=True); run=0.0
-    np.savez(out, **{k:np.array(v) for k,v in lora_params(model).items()})
+            if step%CKPT==0:
+                save(out+".ckpt"); print("  checkpoint -> %s.ckpt (step %d)"%(out,step),flush=True)
+    save(out)
     print("saved LoRA -> %s (%d steps, %.0fs)"%(out,step,time.time()-t0),flush=True)
 
 if __name__=="__main__": main()

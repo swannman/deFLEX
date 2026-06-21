@@ -19,13 +19,18 @@ def load_lora(model, path):
                 m.lora_a=mx.array(w["d%d.%s.%s.a"%(i,an,pn)]); m.lora_b=mx.array(w["d%d.%s.%s.b"%(i,an,pn)])
 
 def greedy(model, mel, prefix, eot, maxlen=220):
-    feats=model.encoder(mel); toks=list(prefix)
+    feats=model.encoder(mel); toks=list(prefix); gen=[]; seen=set()
     for _ in range(maxlen):
         lg=model.logits(mx.array(toks)[None], feats)
         nx=int(mx.argmax(lg[0,-1]).item())
         if nx==eot: break
+        gen.append(nx)
+        if len(gen)>=3:                               # no-repeat-3gram: stop runaway loops
+            g3=tuple(gen[-3:])
+            if g3 in seen: break
+            seen.add(g3)
         toks.append(nx)
-    return toks[len(prefix):]
+    return gen
 
 def wer(ref, hyp):
     r=ref.upper().split(); h=hyp.upper().split()

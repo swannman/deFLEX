@@ -53,6 +53,8 @@ class SharedRing:
 def log_event(d):
     with open(os.path.expanduser("~/p25_live_events.jsonl"),"a") as fh: fh.write(json.dumps(d)+"\n")
     print("EVENT",json.dumps(d),flush=True)
+def log_grant(tg,src,enc):
+    with open(os.path.expanduser("~/p25_live_grants.jsonl"),"a") as fh: fh.write(json.dumps({"te":time.time(),"tg":tg,"src":src,"enc":bool(enc)})+"\n")
 
 def main():
     import argparse
@@ -71,28 +73,34 @@ def main():
         while not stop.is_set():
             try: job=grabq.get(timeout=0.5)
             except queue.Empty: continue
-            kind,tg,freq,enc,a0,b0,t_cap=job; iq=ring.read(a0,b0)
+            kind,tg,freq,enc,a0,b0,t_cap,src=job; iq=ring.read(a0,b0)
             if iq is None: drop[0]+=1; continue
             n=np.arange(iq.shape[1]); sh=np.exp(-2j*np.pi*(freq-CEN)*n/RATE).astype(np.complex64)
             ys=[upfirdn(ctaps,(iq[c]*sh),1,dec).astype(np.complex64) for c in range(2)]
             M=min(len(y) for y in ys)
             fn="%s/%s_TG%d_%.4f_%d.npz"%(SPOOL,kind,tg,freq/1e6,int(t_cap))
             np.savez(fn,ch0=ys[0][:M],ch1=ys[1][:M],meta=json.dumps(
-                {"kind":kind,"tg":tg,"freq_hz":freq,"enc":enc,"capture_time":t_cap,"fs":FS,"dur_s":M/FS}))
+                {"kind":kind,"tg":tg,"freq_hz":freq,"enc":enc,"capture_time":t_cap,"fs":FS,"dur_s":M/FS,"src":src}))
     for _ in range(4): threading.Thread(target=grabber,daemon=True).start()
 
     active={}; disc={}   # disc: tg -> [count, first_seen_epoch]
     def control():
         ctaps=firwin(1201,12000.0/(RATE/2)).astype(np.float32); win=int(2.0*RATE); dec=int(round(RATE/FS))
-        last_proc=0; sp=[None]
+        last_proc=0; sp=[None]; prim=[0]; chk=[0]
         while not stop.is_set():
             w=ring.pos()
             if w-last_proc<int(1.0*RATE): time.sleep(0.2); continue
             a=max(0,w-win); iq=ring.read(a,w)
             if iq is None: time.sleep(0.2); continue
             last_proc=w
-            nn=np.arange(iq.shape[1]); yc=upfirdn(ctaps,(iq[0]*np.exp(-2j*np.pi*(CTRL-CEN)*nn/RATE)),1,dec)
-            res=P.process(yc.astype(np.complex64),FS,fc=CTRL,status_phase=sp[0]); iden.update(res.get("iden",{}))
+            nn=np.arange(iq.shape[1]); sh=np.exp(-2j*np.pi*(CTRL-CEN)*nn/RATE)
+            def _decch(ci): return P.process(upfirdn(ctaps,(iq[ci]*sh),1,dec).astype(np.complex64),FS,fc=CTRL,status_phase=sp[0])
+            res=_decch(prim[0]); chk[0]+=1
+            if chk[0]>=20 or (not res.get("tsbk_blocks") and res.get("n_bch_valid",0)<10):
+                chk[0]=0; alt=_decch(1-prim[0])
+                if len(alt.get("tsbk_blocks",[]))>len(res.get("tsbk_blocks",[])):
+                    prim[0]=1-prim[0]; res=alt; sp[0]=None; print("# CC decode -> ch%d (RX2%s)"%(prim[0],"AB"[prim[0]]),flush=True)
+            iden.update(res.get("iden",{}))
             if sp[0] is None and res.get("nac")==0x3A5 and res.get("n_bch_valid",0)>=2: sp[0]=res.get("status_phase")
             for blk in res.get("tsbk_blocks",[]):
                 e=TB.parse(blk); k=e.get("kind")
@@ -100,13 +108,16 @@ def main():
                     tg=e["tg"]
                     if tg not in disc: disc[tg]=[0,time.time()]
                     disc[tg][0]+=1
+                    if e.get("unit"): log_grant(tg,e["unit"],bool(e.get("encrypted")))
                     if e.get("emergency"): log_event({"t":time.strftime("%H:%M:%S"),"EMERGENCY":True,"tg":tg,"label":TG.label(tg),"unit":e.get("unit")})
                     if not TG.want(tg, TG_MODE): continue          # talkgroup filter (unknowns kept)
                     fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
                     if not fr or not 850.0<fr<856.0: continue
                     fhz=round(fr*1e6); enc=bool(e.get("encrypted"))
-                    if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":tg,"enc":enc,"kind":"voice","t_start":time.time()}
-                    else: active[fhz]["last_idx"]=w; active[fhz]["enc"]|=enc
+                    if fhz not in active: active[fhz]={"start_idx":a,"last_idx":w,"tg":tg,"enc":enc,"kind":"voice","t_start":time.time(),"src":e.get("unit")}
+                    else:
+                        active[fhz]["last_idx"]=w; active[fhz]["enc"]|=enc
+                        if active[fhz].get("src") is None and e.get("unit"): active[fhz]["src"]=e["unit"]
                 elif k in ("data_ch","data_grant") and e.get("ch"):
                     fr=P.chan_freq(iden,(e["ch"]>>12)&0xF,e["ch"]&0xFFF)
                     if fr and 850.0<fr<856.0:
@@ -119,7 +130,7 @@ def main():
                 if w-c["last_idx"]>end:
                     if not (c["kind"]=="voice" and c["enc"]):
                         grabq.put((c["kind"],c["tg"],fhz,c["enc"],max(c["start_idx"]-int(0.3*RATE),0),
-                                   min(c["last_idx"]+int(0.5*RATE),ring.pos()),c["t_start"]))
+                                   min(c["last_idx"]+int(0.5*RATE),ring.pos()),c["t_start"],c.get("src")))
                     del active[fhz]
     threading.Thread(target=control,daemon=True).start()
 

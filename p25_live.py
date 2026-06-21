@@ -21,10 +21,11 @@ TG_MODE=os.environ.get("P25_TG_MODE","pubsafety")   # all | pubsafety | known (s
 DISC_PATH=os.path.expanduser("~/p25_discovered_tgs.json")
 os.makedirs(SPOOL, exist_ok=True)
 
-def reader_proc(shm_name, N, wpos, stop_val):
+def reader_proc(shm_name, N, wpos, stop_val, gain_val):
     shm=shared_memory.SharedMemory(name=shm_name); buf=np.ndarray((2,N),np.complex64,buffer=shm.buf)
     u=uhd.usrp.MultiUSRP("type=b200")
     for c in (0,1): u.set_rx_antenna("RX2",c); u.set_rx_rate(RATE,c); u.set_rx_gain(GAIN,c)
+    last_g=GAIN
     try: tr=uhd.types.TuneRequest(CEN)
     except AttributeError: tr=uhd.libpyuhd.types.tune_request(CEN)
     for c in (0,1): u.set_rx_freq(tr,c)
@@ -35,6 +36,9 @@ def reader_proc(shm_name, N, wpos, stop_val):
     while not stop_val.value:
         n=rx.recv(bb,md,1.0)
         if md.error_code!=uhd.types.RXMetadataErrorCode.none or n==0: continue
+        if gain_val.value!=last_g:
+            last_g=gain_val.value
+            for c in (0,1): u.set_rx_gain(last_g,c)
         i=wpos.value % N
         if i+n<=N: buf[:,i:i+n]=bb[:,:n]
         else: k=N-i; buf[:,i:]=bb[:,:k]; buf[:,:n-k]=bb[:,k:n]
@@ -61,8 +65,8 @@ def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--minutes",type=float,default=0); a=ap.parse_args()
     N=int(RING_S*RATE); shm=shared_memory.SharedMemory(create=True,size=2*N*8)
     buf=np.ndarray((2,N),np.complex64,buffer=shm.buf)
-    wpos=mp.Value('Q',0); stop_val=mp.Value('b',0)
-    rp=mp.Process(target=reader_proc,args=(shm.name,N,wpos,stop_val),daemon=True); rp.start()
+    wpos=mp.Value('Q',0); stop_val=mp.Value('b',0); gain_val=mp.Value('d',GAIN)
+    rp=mp.Process(target=reader_proc,args=(shm.name,N,wpos,stop_val,gain_val),daemon=True); rp.start()
     ring=SharedRing(buf,N,wpos); stop=threading.Event(); drop=[0]
     try: iden={int(k):tuple(v) for k,v in json.load(open(os.path.expanduser("~/p25_iden.json"))).items()}
     except Exception: iden={}
@@ -133,6 +137,17 @@ def main():
                                    min(c["last_idx"]+int(0.5*RATE),ring.pos()),c["t_start"],c.get("src")))
                     del active[fhz]
     threading.Thread(target=control,daemon=True).start()
+    def agc():
+        time.sleep(20)
+        while not stop.is_set():
+            w=ring.pos(); iq=ring.read(max(0,w-int(0.05*RATE)),w)
+            if iq is not None and iq.shape[1]>2000:
+                pk=float(np.percentile(np.abs(iq),99.99)); g=gain_val.value; ng=g
+                if pk<0.02 and g<50.0: ng=min(50.0,g+2.0)
+                elif pk>0.15 and g>30.0: ng=max(30.0,g-2.0)
+                if ng!=g: gain_val.value=ng; print("# AGC gain %.0f -> %.0f (ADC peak %.2f%% FS)"%(g,ng,100*pk),flush=True)
+            time.sleep(20)
+    threading.Thread(target=agc,daemon=True).start()
 
     t0=time.time(); print("# p25_live: 2-ch %.1f MHz @ %.4f, ring %.0fs, spool %s"%(RATE/1e6,CEN/1e6,RING_S,SPOOL),flush=True)
     try:

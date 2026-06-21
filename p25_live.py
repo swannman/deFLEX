@@ -15,7 +15,7 @@ from scipy.signal import firwin, upfirdn
 import p25_core as P, p25_tsbk as TB, p25_tg as TG
 import uhd
 
-RATE=4.8e6; CEN=852.7e6; CTRL=854.28750e6; GAIN=float(os.environ.get("P25_GAIN","32"))
+RATE=4.8e6; CEN=852.7e6; CTRL=854.28750e6; GAIN=float(os.environ.get("P25_GAIN","44"))
 RING_S=60.0; SPOOL=os.path.expanduser("~/p25spool"); CALL_END_S=2.5; FS=48000.0
 TG_MODE=os.environ.get("P25_TG_MODE","pubsafety")   # all | pubsafety | known (see p25_tg.want)
 DISC_PATH=os.path.expanduser("~/p25_discovered_tgs.json")

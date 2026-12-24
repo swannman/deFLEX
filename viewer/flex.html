@@ -37,6 +37,12 @@
   header .stat { color: var(--dim); font-size: 12px; }
   header .dot { color: var(--accent); }
   header label { color: var(--dim); font-size: 12px; cursor: pointer; user-select: none; }
+  header select, header input {
+    background: var(--bg); color: var(--txt); border: 1px solid var(--line);
+    border-radius: 4px; font: inherit; font-size: 12px; padding: 1px 4px; margin-left: 4px;
+  }
+  .msg .rcpt { color: #8b949e; font-size: 11px; margin-right: 8px; cursor: pointer; }
+  .msg .rcpt:hover { color: var(--accent); }
   header .spacer { flex: 1; }
   #feed {
     flex: 1 1 auto;
@@ -63,6 +69,7 @@
     font-size: 11px;
     margin-right: 6px;
   }
+  .msg .fix { color: var(--accent); font-size: 11px; margin-right: 6px; cursor: help; }
   .msg.new { animation: flash 1s ease-out; }
   @keyframes flash { from { background: #1d2b1d; } to { background: transparent; } }
   #empty { color: var(--dim); padding: 20px 14px; }
@@ -76,6 +83,39 @@
   <span class="stat" id="dedup"></span>
   <span class="spacer"></span>
   <label><input type="checkbox" id="hideGarble" checked> hide garbled</label>
+  <label>category
+    <select id="catSel">
+      <option value="all">all</option>
+      <option value="medical">medical (all)</option>
+      <optgroup label="Medical">
+        <option value="med-beds">med-beds</option>
+        <option value="med-clinical">med-clinical</option>
+        <option value="med-ops">med-ops</option>
+        <option value="med-imaging">med-imaging</option>
+        <option value="med-lab">med-lab</option>
+        <option value="med-pharmacy">med-pharmacy</option>
+        <option value="med-code">med-code</option>
+        <option value="med-facility">med-facility</option>
+        <option value="med-other">med-other</option>
+      </optgroup>
+      <optgroup label="Other">
+        <option value="fab">fab</option>
+        <option value="scada">scada</option>
+        <option value="noc">noc</option>
+        <option value="it">it</option>
+        <option value="weather">weather</option>
+        <option value="police">police</option>
+        <option value="aerospace">aerospace</option>
+        <option value="sms">sms</option>
+        <option value="other">other</option>
+        <option value="garbled">garbled</option>
+      </optgroup>
+    </select>
+  </label>
+  <label>recipient
+    <input id="rcptSel" list="rcptList" placeholder="capcode#" size="9" autocomplete="off">
+    <datalist id="rcptList"></datalist>
+  </label>
 </header>
 <div id="feed"><div id="empty">waiting for pages…</div></div>
 
@@ -85,8 +125,21 @@ const statusEl = document.getElementById('status');
 const dot = document.getElementById('dot');
 const countEl = document.getElementById('count');
 const hideGarble = document.getElementById('hideGarble');
+const catSel = document.getElementById('catSel');
+const rcptSel = document.getElementById('rcptSel');
 const MAX_ROWS = 500;
 let count = 0;
+
+function visible(readable, cat, rcpt) {
+  const r = rcptSel.value.trim();
+  if (r) return (rcpt || '') === r;   // recipient filter overrides everything else
+  const sel = catSel.value;
+  cat = cat || 'other';
+  if (sel === 'medical') { if (!cat.startsWith('med-')) return false; }
+  else if (sel !== 'all' && cat !== sel) return false;
+  if (hideGarble.checked && !readable && sel !== 'garbled') return false;
+  return true;
+}
 
 function atBottom() {
   return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
@@ -106,7 +159,9 @@ function addMsg(m, animate) {
   const row = document.createElement('div');
   row.className = 'msg' + (m.readable ? '' : ' garble') + (animate ? ' new' : '');
   if (!m.readable) row.dataset.garble = '1';
-  if (hideGarble.checked && !m.readable) row.style.display = 'none';
+  row.dataset.cat = m.category || 'other';
+  row.dataset.rcpt = m.rcpt || '';
+  if (!visible(m.readable, row.dataset.cat, row.dataset.rcpt)) row.style.display = 'none';
 
   const meta = document.createElement('span');
   meta.className = 'meta';
@@ -114,17 +169,31 @@ function addMsg(m, animate) {
   const net = document.createElement('span');
   net.className = 'net';
   net.textContent = m.net;
+  const rcpt = document.createElement('span');
+  rcpt.className = 'rcpt';
+  if (m.rcpt && m.rcpt !== '0') {
+    rcpt.textContent = '#' + m.rcpt;
+    rcpt.title = 'recipient capcode — click to show only this recipient';
+    rcpt.onclick = () => { rcptSel.value = m.rcpt; applyFilters(); };
+  }
   const body = document.createElement('span');
   body.className = 'body';
   body.textContent = m.body;
 
-  row.append(meta, net);
+  row.append(meta, net, rcpt);
   if (m.stitched) {
     const st = document.createElement('span');
     st.className = 'stitch';
     st.textContent = '⋯joined';
     st.title = 'reassembled from multiple FLEX fragments';
     row.append(st);
+  }
+  if (m.corrected) {
+    const fx = document.createElement('span');
+    fx.className = 'fix';
+    fx.textContent = '✎';
+    fx.title = 'auto-corrected (voting/template). original: ' + (m.orig || '');
+    row.append(fx);
   }
   row.append(body);
   feed.appendChild(row);
@@ -136,13 +205,17 @@ function addMsg(m, animate) {
   if (stick) feed.scrollTop = feed.scrollHeight;
 }
 
-hideGarble.addEventListener('change', () => {
+function applyFilters() {
   const stick = atBottom();
-  document.querySelectorAll('.msg[data-garble]').forEach(r => {
-    r.style.display = hideGarble.checked ? 'none' : '';
+  document.querySelectorAll('.msg').forEach(r => {
+    const readable = !r.dataset.garble;
+    r.style.display = visible(readable, r.dataset.cat || 'other', r.dataset.rcpt || '') ? '' : 'none';
   });
   if (stick) feed.scrollTop = feed.scrollHeight;
-});
+}
+hideGarble.addEventListener('change', applyFilters);
+catSel.addEventListener('change', applyFilters);
+rcptSel.addEventListener('input', applyFilters);
 
 async function loadRecent() {
   try {
@@ -162,6 +235,23 @@ async function pollStats() {
   } catch (e) { /* ignore */ }
 }
 setInterval(pollStats, 5000);
+
+async function loadRecipients() {
+  try {
+    const r = await fetch('/recipients');
+    const list = await r.json();
+    const dl = document.getElementById('rcptList');
+    dl.innerHTML = '';
+    list.forEach(x => {
+      const o = document.createElement('option');
+      o.value = x.rcpt;
+      o.label = (x.count + '× ' + (x.sample || '')).slice(0, 60);
+      dl.appendChild(o);
+    });
+  } catch (e) { /* ignore */ }
+}
+loadRecipients();
+setInterval(loadRecipients, 10000);
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';

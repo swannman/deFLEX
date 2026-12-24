@@ -25,15 +25,16 @@ import json
 import os
 import re
 import time
-from collections import deque
+from collections import deque, Counter
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 # ---- Config ----
-LOG_GLOB = "/var/log/flex/*.log"
+LOG_GLOB = os.environ.get("FLEX_LOG_GLOB", "/var/log/flex/*.log")
 STATIC_DIR = Path("/usr/local/share/flex-tail")
+TEMPLATES_PATH = "/var/lib/flex-classifier/templates.json"
 RING_LEN = 300           # messages kept in memory for initial page load
 POLL_INTERVAL = 0.5      # seconds between file polls
 SEED_TAIL_BYTES = 16000  # how much of each log's tail to replay on startup
@@ -70,6 +71,9 @@ ring: deque = deque(maxlen=RING_LEN)
 clients: set[WebSocket] = set()
 clients_lock = asyncio.Lock()
 stats = {"emitted": 0, "deduped": 0, "stitched": 0, "dropped": 0}
+recipients: Counter = Counter()   # capcode -> volume (recipient grouping)
+rcpt_sample: dict = {}            # capcode -> a representative readable body
+TEMPLATES: list = []             # canonical boilerplate phrases (longest-first)
 
 app = FastAPI(title="FLEX Pager Feed")
 
@@ -87,6 +91,7 @@ def parse_line(line: str):
         p = rest.split("|")
         if len(p) < 8 or p[6] != "ALN":
             return None
+        freq = p[1]
         capcode = p[3]
         fragmark = p[7]
         flag = fragmark[-1] if fragmark and fragmark[-1] in "KFC" else "K"
@@ -96,6 +101,7 @@ def parse_line(line: str):
         p = rest.split("|")
         if len(p) < 6 or p[5] != "ALN":
             return None
+        freq = p[1]
         capcode = p[4]
         flag = "K"
         body = "|".join(p[6:]) if len(p) > 6 else ""
@@ -107,7 +113,7 @@ def parse_line(line: str):
     body = " ".join(body.split())
     if not body:
         return None
-    return {"ts": ts, "capcode": capcode, "flag": flag, "body": body}
+    return {"ts": ts, "freq": freq, "capcode": capcode, "flag": flag, "body": body}
 
 
 _B64_CHARS = set(
@@ -180,6 +186,105 @@ def is_readable(body: str) -> bool:
     return bool(re.search(r"[A-Za-z]{3,}", b))
 
 
+def load_templates():
+    global TEMPLATES
+    try:
+        TEMPLATES = sorted(json.load(open(TEMPLATES_PATH)), key=len, reverse=True)
+    except Exception:
+        TEMPLATES = []
+
+
+def _align(ref, copy):
+    """Map each copy char onto reference positions via difflib opcodes, so a copy
+    shifted by an insertion/deletion still lines up. Returns list len(ref); each
+    entry is the copy's char at that ref position, or None where it has no match."""
+    out = [None] * len(ref)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ref, copy).get_opcodes():
+        if tag in ("equal", "replace"):
+            for k in range(min(i2 - i1, j2 - j1)):
+                out[i1 + k] = copy[j1 + k]
+    return out
+
+
+def vote(copies):
+    """Per-position majority across retransmit copies ALIGNED to the cleanest copy
+    (handles shifted copies via difflib opcodes, not just equal-length ones). Only
+    copies >=0.8 similar to the reference contribute; ties break toward the
+    alphabetic char (FEC garble injects symbols/digits). Needs >=2 aligned copies."""
+    if len(copies) <= 1:
+        return copies[0] if copies else ""
+    ref = min(copies, key=lambda b: sum(1 for c in b if not c.isalpha()))
+    aligns = [list(ref)]
+    for c in copies:
+        if c is ref:
+            continue
+        if difflib.SequenceMatcher(None, ref, c).ratio() >= 0.8:
+            aligns.append(_align(ref, c))
+    if len(aligns) < 2:
+        return ref
+    out = []
+    for i in range(len(ref)):
+        cand = [a[i] for a in aligns if a[i] is not None]
+        v = Counter(cand) if cand else None
+        out.append(max(v.items(), key=lambda kv: (kv[1], kv[0].isalpha()))[0]
+                   if v else ref[i])
+    return "".join(out)
+
+
+def snap(body):
+    """Restore known boilerplate phrases (callers gate OUT medical). Conservative:
+    only replaces a span that closely matches a template AND shares an exact 5-char
+    run with it, so it can't fabricate payload — it only repairs machine boilerplate."""
+    if not TEMPLATES or len(body) < 14:
+        return body
+    best = None                            # (ratio, pos, template)
+    for a in TEMPLATES:
+        la = len(a)
+        if la < 14 or la > len(body) + 4 or a in body:
+            continue
+        if not any(a[j:j + 5] in body for j in range(0, la - 5, 5)):
+            continue                       # cheap prefilter: a clean 5-char run survives
+        for i in range(0, len(body) - la + 5):
+            r = difflib.SequenceMatcher(None, body[i:i + la], a).ratio()
+            if best is None or r > best[0]:
+                best = (r, i, a)
+    if best and best[0] >= 0.86:           # high bar: only a near-exact garbled match
+        _, i, a = best
+        return body[:i] + a + body[i + len(a):]
+    return body
+
+
+_VOWEL = set("aeiouAEIOU")
+
+
+def _words(b):
+    """Count real-word-looking tokens (>=3 letters, a vowel, not random FEC case)."""
+    n = 0
+    for t in b.split():
+        L = [c for c in t if c.isalpha()]
+        if (len(L) >= 3 and any(c in _VOWEL for c in L) and
+                (t.islower() or t.isupper() or t.istitle() or
+                 sum(1 for a, c in zip(L, L[1:]) if a.islower() != c.islower()) < 2)):
+            n += 1
+    return n
+
+
+def _nonalpha(b):
+    return sum(1 for c in b if not (c.isalpha() or c == " "))
+
+
+def restore(best, copies, category):
+    """Retransmit-vote (all) + template-snap (non-medical), but ONLY accept the
+    result if it strictly does not worsen the message (>= real words AND <= garble
+    chars). Otherwise return the cleanest original copy. Can only help or no-op."""
+    cand = vote(copies or [best])
+    if not category.startswith("med-"):
+        cand = snap(cand)
+    if cand != best and _words(cand) >= _words(best) and _nonalpha(cand) <= _nonalpha(best):
+        return cand
+    return best
+
+
 class Processor:
     """Dedup + fragment-stitch pipeline. Calls emit_cb(msg_dict) for each
     finished message. Capcode is used only as a key; never placed in msg_dict."""
@@ -203,7 +308,7 @@ class Processor:
                 return g
         return None
 
-    def _emit(self, capcode, ts, carrier, body, now, stitched):
+    def _emit(self, capcode, ts, carrier, body, now, stitched, category="?"):
         body = body.strip()
         if not body:
             return
@@ -227,24 +332,39 @@ class Processor:
         if g is not None:
             stats["deduped"] += 1
             g["expiry"] = now + DEDUP_WINDOW
+            g["copies"].append(body)                     # gather for retransmit voting
             if not g["emitted"] and cand < g["score"]:   # cleaner -> hold this one
                 g.update(body=body, ts=ts, stitched=stitched, score=cand)
             return
-        self.groups.append(dict(carrier=carrier, body=body, ts=ts, stitched=stitched,
-                                score=cand, deadline=now + COALESCE_SECS,
-                                expiry=now + DEDUP_WINDOW, emitted=False))
+        self.groups.append(dict(carrier=carrier, category=category, rcpt=capcode, body=body,
+                                copies=[body], ts=ts, stitched=stitched, score=cand,
+                                deadline=now + COALESCE_SECS, expiry=now + DEDUP_WINDOW,
+                                emitted=False))
 
     def _emit_group(self, g):
         stats["emitted"] += 1
         if g["stitched"]:
             stats["stitched"] += 1
+        rcpt = str(g.get("rcpt", ""))
+        cat = g.get("category", "?")
+        best = g["body"]                                  # least-garbled single copy
+        fixed = restore(best, g.get("copies", [best]), cat)  # vote+snap, safety-gated
+        corrected = fixed != best
         msg = {
             "ts": g["ts"],
             "net": CARRIER_NAME.get(g["carrier"], g["carrier"]),
-            "body": g["body"],
-            "readable": is_readable(g["body"]),
+            "category": cat,
+            "rcpt": rcpt,
+            "body": fixed,
+            "orig": best if corrected else "",
+            "corrected": corrected,
+            "readable": is_readable(fixed),
             "stitched": g["stitched"],
         }
+        if rcpt and rcpt not in ("0", "101"):   # 0 = legacy, 101 = broadcast/system addr
+            recipients[rcpt] += 1
+            if is_readable(fixed):
+                rcpt_sample[rcpt] = fixed[:80]
         ring.append(msg)
         self.emit_cb(msg)
 
@@ -252,14 +372,15 @@ class Processor:
         p = self.pending.pop(capcode, None)
         if p:
             self._emit(capcode, p["ts"], p["carrier"], "".join(p["parts"]),
-                       now, stitched=len(p["parts"]) > 1)
+                       now, len(p["parts"]) > 1, p.get("category", "?"))
 
     def feed(self, rec, carrier, now):
         cap, flag, body, ts = rec["capcode"], rec["flag"], rec["body"], rec["ts"]
+        category = rec.get("category", carrier)
         if flag == "F":
             self._flush(cap, now)  # close any prior open fragment first
-            self.pending[cap] = {"parts": [body], "ts": ts,
-                                  "carrier": carrier, "deadline": now + STITCH_TIMEOUT}
+            self.pending[cap] = {"parts": [body], "ts": ts, "carrier": carrier,
+                                  "category": category, "deadline": now + STITCH_TIMEOUT}
         elif flag == "C":
             p = self.pending.get(cap)
             if p:
@@ -267,10 +388,10 @@ class Processor:
                 p["deadline"] = now + STITCH_TIMEOUT
             else:
                 # Orphan continuation (missed the F) -> emit standalone.
-                self._emit(cap, ts, carrier, body, now, stitched=False)
+                self._emit(cap, ts, carrier, body, now, False, category)
         else:  # "K" -> complete standalone
             self._flush(cap, now)
-            self._emit(cap, ts, carrier, body, now, stitched=False)
+            self._emit(cap, ts, carrier, body, now, False, category)
 
     def tick(self, now):
         for cap in [c for c, p in self.pending.items() if p["deadline"] <= now]:
@@ -313,9 +434,7 @@ def seed_ring():
     seed_proc = Processor(lambda m: None)  # ring is filled inside _emit
     records = []
     for path in glob.glob(LOG_GLOB):
-        carrier = os.path.basename(path)[:-4]
-        if carrier in SKIP_CARRIERS:
-            continue
+        category = os.path.basename(path)[:-4]
         try:
             size = os.path.getsize(path)
             with open(path, "r", errors="replace") as f:
@@ -325,7 +444,8 @@ def seed_ring():
                 for line in f:
                     rec = parse_line(line)
                     if rec:
-                        records.append((rec, carrier))
+                        rec["category"] = category
+                        records.append((rec, rec["freq"]))
         except OSError:
             continue
     records.sort(key=lambda rc: rc[0]["ts"])
@@ -342,9 +462,7 @@ async def tailer():
         await asyncio.sleep(POLL_INTERVAL)
         now = time.time()
         for path in glob.glob(LOG_GLOB):
-            carrier = os.path.basename(path)[:-4]
-            if carrier in SKIP_CARRIERS:
-                continue
+            category = os.path.basename(path)[:-4]
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -364,12 +482,14 @@ async def tailer():
             for line in chunk.splitlines():
                 rec = parse_line(line)
                 if rec:
-                    processor.feed(rec, carrier, now)
+                    rec["category"] = category
+                    processor.feed(rec, rec["freq"], now)
         processor.tick(now)
 
 
 @app.on_event("startup")
 async def startup():
+    load_templates()
     seed_ring()
     asyncio.create_task(tailer())
 
@@ -387,7 +507,14 @@ async def recent():
 @app.get("/stats")
 async def get_stats():
     return {**stats, "ring": len(ring), "pending": len(processor.pending),
-            "clients": len(clients)}
+            "clients": len(clients), "recipients": len(recipients)}
+
+
+@app.get("/recipients")
+async def get_recipients():
+    """Top recipients by page volume — surfaces single-person email pagers etc."""
+    return [{"rcpt": r, "count": c, "sample": rcpt_sample.get(r, "")}
+            for r, c in recipients.most_common(60)]
 
 
 @app.websocket("/ws")

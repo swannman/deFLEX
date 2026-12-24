@@ -39,13 +39,14 @@ def _escape(body):
 
 
 def make_flex_on_page(carrier, lf):
-    """FLEX log line: <ts> FLEX|<carrier>|<slot>|<tier>|0|ALN|<body>. ALN only."""
+    """FLEX log line: <ts> FLEX|<carrier>|<slot>|<tier>|<capcode>|ALN|<body>. ALN only.
+    Field 5 = the real recipient capcode (from parse_capcode), matching POCSAG's layout."""
     def on_page(rec):
-        slot, typ, body, tier, pr, en = rec
+        slot, typ, body, tier, pr, en, cap = rec
         if typ != "ALN":
             return
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        line = "%s FLEX|%d|%d|%s|0|ALN|%s" % (ts, carrier, slot, tier, _escape(body))
+        line = "%s FLEX|%d|%d|%s|%d|ALN|%s" % (ts, carrier, slot, tier, cap, _escape(body))
         lf.write(line + "\n") if lf else print(line)
     return on_page
 

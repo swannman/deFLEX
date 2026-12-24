@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import queue
+import collections
 import multiprocessing as mp
 
 import numpy as np
@@ -33,9 +34,12 @@ class RingSink(gr.sync_block):
                                in_sig=[np.complex64], out_sig=None)
         self.queues = queues
         self.dropped_chunks = 0
+        self._pw = collections.deque(maxlen=2048)   # recent chunk mean-power -> RSSI/SNR
 
     def work(self, input_items, output_items):
         x = np.asarray(input_items[0], dtype=np.complex64).copy()
+        if len(x):
+            self._pw.append(float(np.mean(x.real.astype(np.float64)**2 + x.imag.astype(np.float64)**2)))
         for q in self.queues:
             try:
                 q.put_nowait(x)
@@ -51,6 +55,14 @@ class RingSink(gr.sync_block):
                     pass
         return len(input_items[0])
 
+    def rf_stats(self):
+        if not self._pw:
+            return (None, None, None)
+        a = np.array(self._pw)
+        noise = 10.0*np.log10(np.percentile(a, 10) + 1e-20)
+        peak  = 10.0*np.log10(np.percentile(a, 99) + 1e-20)
+        return (round(float(noise), 1), round(float(peak), 1), round(float(peak - noise), 1))
+
 
 # Per-driver default gain when --gain is not given. AGC pumps on the noise floor
 # and corrupts marginal paging bursts, so sdrplay/airspy use fixed manual gain;
@@ -63,6 +75,28 @@ _DEFAULT_GAIN = {
 _DEFAULT_ANTENNA = {"sdrplay": "Antenna A"}
 
 
+def build_osmo_source(center, samp_rate, gain=None, ppm=None, device="rtl=0"):
+    """gr-osmosdr (native librtlsdr) source for the RTL-SDR, bypassing gr-soapy.
+    The RTL exposes a single LNA tuner-gain stage (0-49.6 dB) plus IF/BB gain;
+    we drive only the tuner gain and leave IF/BB at osmosdr defaults. AGC when
+    gain is None/'agc'. Used because gr-soapy delivered no decodes on 453.900
+    at any gain while the native path does."""
+    import osmosdr
+    src = osmosdr.source(args=device)
+    src.set_sample_rate(samp_rate)
+    src.set_center_freq(center, 0)
+    if ppm is not None:
+        src.set_freq_corr(float(ppm), 0)
+    g = gain if gain is not None else _DEFAULT_GAIN.get("rtlsdr", "agc")
+    if g == "agc":
+        src.set_gain_mode(True, 0)
+    else:
+        src.set_gain_mode(False, 0)
+        val = float(next(iter(g.values()))) if isinstance(g, dict) else float(g)
+        src.set_gain(val, 0)
+    return src
+
+
 def build_source(driver, center, samp_rate, gain=None, antenna=None,
                  ppm=None, bandwidth=None):
     """SoapySDR source for `driver`, tuned to `center`. All knobs default per
@@ -72,6 +106,8 @@ def build_source(driver, center, samp_rate, gain=None, antenna=None,
       ppm       -- frequency correction (ppm), optional/driver-dependent
       bandwidth -- analog filter bandwidth (Hz), optional/driver-dependent
     """
+    if driver == "rtlsdr":
+        return build_osmo_source(center, samp_rate, gain=gain, ppm=ppm)
     src = soapy.source(f"driver={driver}", "fc32", 1, "", "", [""], [""])
     src.set_sample_rate(0, samp_rate)
     src.set_frequency(0, center)
@@ -106,7 +142,8 @@ def build_source(driver, center, samp_rate, gain=None, antenna=None,
 
 
 def build_channelizer(carrier_queues, center, samp_rate, driver, gain=None,
-                      antenna=None, ppm=None, bandwidth=None):
+                      antenna=None, ppm=None, bandwidth=None,
+                      fm_carriers=None, fm_base_port=7001, fm_rate=25000):
     """source -> per-carrier freq_xlate(decimate to CHAN_RATE) -> RingSink.
     carrier_queues: {carrier_hz: [queue, ...]}. Returns a startable top_block
     with .rings[carrier] for drop-stats."""
@@ -125,19 +162,48 @@ def build_channelizer(carrier_queues, center, samp_rate, driver, gain=None,
         tb.connect(src, xlate, ring)
         tb.rings[carrier] = ring
         tb._blocks += [xlate, ring]
+    # --- optional analog-FM voice channels -> TCP servers (for the Whisper monitor).
+    # Two-stage decimation: wide-transition xlate to CHAN_RATE (cheap at samp_rate),
+    # then a narrow voice LPF to fm_rate before the FM discriminator.
+    if fm_carriers:
+        from gnuradio import blocks, analog, zeromq
+        d2 = int(round(RC.CHAN_RATE / fm_rate))
+        vt = firdes.low_pass(1.0, RC.CHAN_RATE, 6500, 6000)
+        tb.fm_ports = {}
+        for i, fc in enumerate(fm_carriers):
+            port = fm_base_port + i
+            xl = filter.freq_xlating_fir_filter_ccf(decim, taps, float(fc - center), samp_rate)
+            lp = filter.fir_filter_ccf(d2, vt)
+            quad = analog.quadrature_demod_cf(0.8)   # NBFM +-5kHz dev at fm_rate
+            deemph = analog.fm_deemph(fm_rate, 75e-6)   # restores FM-quieting detection + cleaner audio
+            f2s = blocks.float_to_short(1, 16000.0)
+            zsink = zeromq.pub_sink(gr.sizeof_short, 1, "tcp://127.0.0.1:%d" % port, 100, False, -1)
+            tb.connect(src, xl, lp, quad, deemph, f2s, zsink)
+            tb.fm_ports[fc] = port
+            tb._blocks += [xl, lp, quad, deemph, f2s, zsink]
+            # debug: publish the pre-demod complex baseband (fm_rate) for selected carriers
+            if str(int(fc)) in os.environ.get("FM_IQ_DEBUG", "").split(","):
+                iqsink = zeromq.pub_sink(gr.sizeof_gr_complex, 1, "tcp://127.0.0.1:%d" % (port + 900), 100, False, -1)
+                tb.connect(lp, iqsink)
+                tb._blocks += [iqsink]
+                # wide debug IQ: stage-1 baseband (CHAN_RATE 250 kHz, +-125 kHz) for spur/SNR analysis
+                wiqsink = zeromq.pub_sink(gr.sizeof_gr_complex, 1, "tcp://127.0.0.1:%d" % (port + 901), 100, False, -1)
+                tb.connect(xl, wiqsink)
+                tb._blocks += [wiqsink]
     return tb
 
 
 def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
              driver="sdrplay", log_dir=RC.LOG_DIR, inv=False,
-             gain=None, antenna=None, ppm=None, bandwidth=None):
+             gain=None, antenna=None, ppm=None, bandwidth=None,
+             fm_carriers=None, fm_base_port=7001):
     """Tune one SDR to `center`, channelize, and spawn one worker process per
     (carrier, protocol). Blocks until KeyboardInterrupt. `inv` flips FLEX tone
     polarity for a spectrally-mirrored capture (POCSAG auto-detects polarity).
     gain/antenna/ppm/bandwidth override the per-driver SDR defaults (see
     build_source)."""
     a = RC.assign(flex_carriers, pocsag_carriers)
-    oob = RC.check_in_band(list(a), center, samp_rate)
+    oob = RC.check_in_band(list(a) + list(fm_carriers or []), center, samp_rate)
     if oob:
         raise SystemExit(f"carriers outside the {samp_rate/1e6:.1f} MHz window around "
                          f"{center/1e6:.4f} MHz: {[round(c/1e6, 4) for c in oob]} MHz")
@@ -165,9 +231,12 @@ def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
         carrier_queues[carrier] = qs
 
     tb = build_channelizer(carrier_queues, center, samp_rate, driver, gain=gain,
-                           antenna=antenna, ppm=ppm, bandwidth=bandwidth)
+                           antenna=antenna, ppm=ppm, bandwidth=bandwidth,
+                           fm_carriers=fm_carriers, fm_base_port=fm_base_port)
     nflex = sum(1 for v in a.values() if "flex" in v)
     npoc = sum(1 for v in a.values() if "pocsag" in v)
+    if fm_carriers:
+        print(f"  + {len(fm_carriers)} analog-FM voice channels -> TCP {fm_base_port}-{fm_base_port+len(fm_carriers)-1}", file=sys.stderr, flush=True)
     print(f"receiver LIVE: {driver} @ {center/1e6:.4f} MHz, {samp_rate} S/s -> "
           f"{len(a)} carriers ({nflex} FLEX, {npoc} POCSAG) @ {RC.CHAN_RATE} Hz -> "
           f"worker PROCESSES numba={RC.F._HAVE_NUMBA}", file=sys.stderr, flush=True)
@@ -177,7 +246,8 @@ def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
             time.sleep(30)
             pgs = {f"{c/1e6:.4f}:{pr}": v.value for (c, pr), v in pages.items()}
             drops = {round(c/1e6, 4): tb.rings[c].dropped_chunks for c in carrier_queues}
-            print(f"[recv] pages={pgs} dropped={drops}", file=sys.stderr, flush=True)
+            rf = {round(c/1e6, 4): tb.rings[c].rf_stats() for c in carrier_queues}
+            print(f"[recv] pages={pgs} dropped={drops} rf={rf}", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         tb.stop(); tb.wait()
         for qs in carrier_queues.values():

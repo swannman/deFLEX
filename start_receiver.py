@@ -46,6 +46,10 @@ def main():
                     help="comma-separated FLEX carrier frequencies in MHz")
     ap.add_argument("--pocsag", default="",
                     help="comma-separated POCSAG carrier frequencies in MHz")
+    ap.add_argument("--fm", default="",
+                    help="comma-separated analog-FM voice carrier freqs in MHz")
+    ap.add_argument("--fm-base-port", type=int, default=7001,
+                    help="first TCP port for --fm channels")
     ap.add_argument("--center", type=float,
                     help="SDR tuner center frequency in MHz "
                          "(default: midpoint of all carriers)")
@@ -70,7 +74,8 @@ def main():
 
     flex = _mhz_list(args.flex)
     pocsag = _mhz_list(args.pocsag)
-    carriers = sorted(set(flex) | set(pocsag))
+    fm = _mhz_list(args.fm)
+    carriers = sorted(set(flex) | set(pocsag) | set(fm))
     if not carriers:
         ap.error("specify at least one carrier via --flex and/or --pocsag")
     center = (int(round(args.center * 1e6)) if args.center is not None
@@ -86,7 +91,8 @@ def main():
     receiver_sdr.run_live(flex, pocsag, center, samp_rate=args.samp_rate,
                           driver=args.driver, log_dir=args.log or R.LOG_DIR,
                           inv=args.inv, gain=gain, antenna=args.antenna,
-                          ppm=args.ppm, bandwidth=args.bandwidth)
+                          ppm=args.ppm, bandwidth=args.bandwidth,
+                          fm_carriers=fm, fm_base_port=args.fm_base_port)
 
 
 if __name__ == "__main__":

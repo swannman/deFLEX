@@ -536,11 +536,12 @@ class POCSAGStream:
         `advance` seconds, so each has the whole overlap left to contain its
         message. This is the pass that decides what is recoverable, but a page
         waits up to a full window for it.
-      * the FAST pass (fast_s / fast_step_s) re-decodes the newest few seconds
-        every step and emits a page as soon as it is complete -- ended by an
-        IDLE or the next address, or followed by a second of nothing -- provided
-        every one of its codewords decoded. That cuts the delay from tens of
-        seconds to about one. Set fast_s=0 to disable.
+      * the optional FAST pass (fast_s / fast_step_s) re-decodes the newest few
+        seconds every step and emits a page as soon as it is complete -- ended
+        by an IDLE or the next address, or followed by a second of nothing --
+        provided every one of its codewords decoded. It is OFF by default
+        (fast_s=0) because it costs several times the CPU of the window pass;
+        fast_s=6 cuts the delay from tens of seconds to about one.
 
     Both passes see the same transmission, so emissions are de-duplicated: a
     page is dropped if the same address was already emitted within DEDUP_S
@@ -554,7 +555,7 @@ class POCSAGStream:
     LONGER_BY = 8          # a later decode this much longer than an emitted one replaces it
 
     def __init__(self, in_rate=IN_RATE_DEFAULT, window_s=30.0, advance_s=25.0,
-                 on_page=None, fast_s=6.0, fast_step_s=1.0, prefilter=True):
+                 on_page=None, fast_s=0.0, fast_step_s=1.0, prefilter=True):
         self.in_rate = in_rate
         self.window = int(window_s * in_rate)
         self.advance = int(advance_s * in_rate)

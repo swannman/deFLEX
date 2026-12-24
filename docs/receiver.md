@@ -102,8 +102,11 @@ shared by the harness and both single-carrier receivers.
 
 The overlapped window is what makes weak pages recoverable, but on its own it
 means a page is only logged when the window it falls in completes: up to 30 s
-for POCSAG and 60 s for FLEX. Each stream decoder therefore also runs a short
-**fast pass** over the newest few seconds:
+for POCSAG and 60 s for FLEX. Where that matters, each stream decoder can also
+run a short **fast pass** over the newest few seconds. It is **off by default**
+(`fast_frames=0` on `FLEXStream`, `fast_s=0` on `POCSAGStream`) because it
+roughly doubles decode CPU for FLEX and costs more than that for POCSAG; the
+receiver does not enable it. When enabled (`fast_frames=4`, `fast_s=6`):
 
 - **FLEX** re-decodes the newest 4 frames every 2 frames and emits only pages
   whose fragment checksum passes, so the text is exact.
@@ -112,8 +115,8 @@ for POCSAG and 60 s for FLEX. Each stream decoder therefore also runs a short
   of nothing), every codeword decoded, and the text passes the readability gate.
 
 The window pass still runs and de-duplicates against the fast pass, so it adds
-only what the fast pass missed. Typical delay drops to a few seconds for FLEX
-and about a second after the end of the page for POCSAG.
+only what the fast pass missed. Typical delay then drops to a few seconds for
+FLEX and about a second after the end of the page for POCSAG.
 
 ## Fragment metadata
 

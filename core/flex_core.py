@@ -1128,11 +1128,12 @@ class FLEXStream:
       * the WINDOW pass (window_frames / advance_frames): the long overlapped
         window that locks the frame grid from many sync words. It decides what
         is recoverable, but a page waits up to a full window for it.
-      * the FAST pass (fast_frames / fast_advance): a short window over the
-        newest few frames, run every `fast_advance` frames. It only emits
+      * the optional FAST pass (fast_frames / fast_advance): a short window over
+        the newest few frames, run every `fast_advance` frames. It only emits
         checksum-verified pages, so whatever it catches is exact and the window
-        pass, which de-duplicates against it, adds only what it missed. Set
-        fast_frames=0 to disable.
+        pass, which de-duplicates against it, adds only what it missed. It is
+        OFF by default (fast_frames=0) because it roughly doubles decode CPU;
+        fast_frames=4 logs most pages within a few seconds of air time.
 
     `on_meta`, if given, is called once per distinct alpha fragment with a dict
     describing it (slot, capcode, fragment flags, checksum result, tiers, text),
@@ -1142,7 +1143,7 @@ class FLEXStream:
     SEEN_SLOTS = 256                  # how long de-dup keys are kept, in frame slots
 
     def __init__(self, cfg=None, window_frames=16, advance_frames=8, on_page=None,
-                 fast_frames=4, fast_advance=2, on_meta=None):
+                 fast_frames=0, fast_advance=2, on_meta=None):
         # 16-frame (30 s) window / 8-frame (15 s) advance: corr_frames' grid_phase
         # locks the frame grid from the sync anchors in the window, so a window
         # needs enough anchors (~16) for its grid to match the whole-capture grid

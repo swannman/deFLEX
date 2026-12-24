@@ -16,9 +16,9 @@ that multimon renders as noise.
   a tier-A page is exactly what was sent.
 - **Per-page tiers (A/B/C/D).** A = verified and readable, B = readable but not
   verified, C = valid but not readable text, D = corrupt.
-- **Low latency.** A fast pass logs FLEX pages within a few seconds and POCSAG
-  pages about a second after they end, while the long overlapped window still
-  recovers the weak ones.
+- **Optional low latency.** An off-by-default fast pass logs FLEX pages within
+  a few seconds and POCSAG pages about a second after they end, at roughly
+  double the decode CPU; the long overlapped window still recovers the weak ones.
 - **Strong weak-carrier recovery.** A matched-filter sync correlator plus a
   periodic frame-grid comb pull clean pages off carriers well into the noise.
 - **Live multi-carrier, multi-protocol reception.** A harness tunes one SDR,

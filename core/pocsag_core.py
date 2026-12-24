@@ -343,7 +343,7 @@ def _fsc_hits(bits):
 TX_GAP_BITS = 2 * BAUD     # sync words further apart than this are separate transmissions
 
 
-def decode_demod(y, on_page=None, detail=False):
+def decode_demod(y, on_page=None, detail=False, trim_bits=0):
     """Decode an oversampled, DC-blocked demod into alpha pages.
 
     This is where 'symbol timing recovery' happens, the cheap way. Two unknowns:
@@ -361,6 +361,12 @@ def decode_demod(y, on_page=None, detail=False):
     with no gap longer than TX_GAP_BITS) and each run is decoded with the phase
     and polarity that found the most sync words inside it.
 
+    `trim_bits` ignores that many bits at the END of the block. The last few
+    symbols of any block are unreliable (the filters and the DC estimate run off
+    the edge), and a corrupted codeword there can decode as an address or IDLE
+    and close a page that is in fact still arriving. A caller that will see the
+    same signal again in a later, longer block should trim.
+
     Returns list of (address, function, text_bytes, sym_pos), or with
     detail=True the page dicts of _scan_pages plus 'nbits' (stream length)."""
     cands = []                                  # (soft stream, FSC hit positions)
@@ -372,7 +378,10 @@ def decode_demod(y, on_page=None, detail=False):
                 cands.append((soft, hits))
     recs = []
     if cands:
-        nbits = min(len(soft) for soft, _ in cands)
+        nbits = max(0, min(len(soft) for soft, _ in cands) - trim_bits)
+        cands = [(soft, hits[hits + CW_BITS <= nbits]) for soft, hits in cands]
+        cands = [c for c in cands if len(c[1])]
+    if cands:
         allpos = np.sort(np.concatenate([h for _, h in cands]))
         runs = []
         start = prev = int(allpos[0])
@@ -493,7 +502,8 @@ def _scan_bits(bits, soft):
     return [(r["addr"], r["func"], r["text"], r["pos"]) for r in _scan_pages(bits, soft)]
 
 
-def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, detail=False):
+def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, detail=False,
+                    trim_bits=0):
     """Full pipeline from complex baseband to alpha pages: channel filter ->
     FM demod -> resample to OSR/symbol -> DC-block -> phase-search + frame
     parse. Returns list of (address, function, text, sym_pos); with detail=True
@@ -503,7 +513,7 @@ def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, de
     d = fm_demod(x)
     y = _decimate_to_osr(d, in_rate)
     y = _dc_block(y)
-    return decode_demod(y, on_page=on_page, detail=detail)
+    return decode_demod(y, on_page=on_page, detail=detail, trim_bits=trim_bits)
 
 
 class POCSAGStream:
@@ -531,7 +541,9 @@ class POCSAGStream:
     DEDUP_S = 1.5         # same address + similar text this close in air time = same page
     SIMILAR = 0.85        # difflib ratio above which two texts are one page
     SILENCE_BITS = 1200   # an open page with this much stream after it is finished
-    FAST_GUARD_BITS = 240  # ignore fast-pass pages starting this close to the window edge
+    FAST_GUARD_BITS = 240  # ignore fast-pass pages starting this close to the window start
+    FAST_TRIM_BITS = 96    # ...and do not trust this many bits at the window end
+    LONGER_BY = 8          # a later decode this much longer than an emitted one replaces it
 
     def __init__(self, in_rate=IN_RATE_DEFAULT, window_s=30.0, advance_s=25.0,
                  on_page=None, fast_s=6.0, fast_step_s=1.0, prefilter=True):
@@ -555,12 +567,20 @@ class POCSAGStream:
         self._recent = collections.deque()   # (air_time_s, addr, text) of emitted pages
 
     def _is_dup(self, t, addr, text):
+        """True if this page was already emitted. A decode that carries clearly
+        more of the same message than the copy already emitted (the earlier one
+        was cut short) is NOT a duplicate: it goes out too, so content is never
+        lost to de-duplication."""
         while self._recent and self._recent[0][0] < t - 120.0:
             self._recent.popleft()
         for t0, a0, x0 in self._recent:
-            if a0 == addr and abs(t0 - t) <= self.DEDUP_S and (
-                    x0 == text or
-                    difflib.SequenceMatcher(None, x0, text).ratio() >= self.SIMILAR):
+            if a0 != addr or abs(t0 - t) > self.DEDUP_S:
+                continue
+            if x0 == text:
+                return True
+            n = min(len(x0), len(text))
+            if difflib.SequenceMatcher(None, x0[:n], text[:n]).ratio() >= self.SIMILAR \
+                    and len(text) < len(x0) + self.LONGER_BY:
                 return True
         return False
 
@@ -576,8 +596,9 @@ class POCSAGStream:
         if self.on_page:
             self.on_page(rec)
 
-    def _decode(self, x):
-        return decode_baseband(x, self.in_rate, prefilter=self.prefilter, detail=True)
+    def _decode(self, x, trim_bits=0):
+        return decode_baseband(x, self.in_rate, prefilter=self.prefilter, detail=True,
+                               trim_bits=trim_bits)
 
     def _emit(self, recs, emit_all, s0):
         for r in recs:
@@ -595,10 +616,13 @@ class POCSAGStream:
         while self.total >= self.fast_pos + self.fast_window:
             a = self.fast_pos - self.base
             if a >= 0:
-                for r in self._decode(self.buf[a:a + self.fast_window]):
+                for r in self._decode(self.buf[a:a + self.fast_window], self.FAST_TRIM_BITS):
                     done = r["closed"] or r["nbits"] - r["end"] >= self.SILENCE_BITS
                     edge = r["pos"] < self.FAST_GUARD_BITS and self.fast_pos > 0
-                    if done and not edge and r["nfail"] == 0:
+                    # Only clean, readable pages go out early. Noise that happens to
+                    # contain a sync word decodes to different junk on every pass;
+                    # leaving junk to the window pass keeps it to one copy, as before.
+                    if done and not edge and r["nfail"] == 0 and is_clean_alpha(r["text"]):
                         self._emit_one(r, self.fast_pos, fast=True)
             self.fast_pos += self.fast_step
 

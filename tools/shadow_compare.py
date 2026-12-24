@@ -62,17 +62,17 @@ def compare(name, prod, shad, flex, show):
         return
     start = max(prod[0]["t"] if prod else 0, shad[0]["t"] if shad else 0)
     # the shadow decoder may log earlier, so give production time to log the newest pages
-    end = min(prod[-1]["t"] if prod else 0, shad[-1]["t"] if shad else 0) - (90 if flex else 45)
-    P = [r for r in prod if start <= r["t"] <= end + 120]
-    S = [r for r in shad if start - 120 <= r["t"] <= end]
+    end = min(prod[-1]["t"] if prod else 0, shad[-1]["t"] if shad else 0) - (150 if flex else 45)
+    P = [r for r in prod if start <= r["t"] <= end + 150]
+    S = [r for r in shad if start - 150 <= r["t"] <= end]
     by = collections.defaultdict(list)
     for r in S:
         by[r["cap"]].append(r)
     same, differ, lead, only_p = [], [], [], []
     used = set()
     for r in P:
-        c = [x for x in by.get(r["cap"], []) if id(x) not in used and abs(x["t"] - r["t"]) <= MATCH_S
-             and (not flex or x["slot"] == r["slot"])]
+        c = [x for x in by.get(r["cap"], []) if id(x) not in used and
+             (x["slot"] == r["slot"] if flex else abs(x["t"] - r["t"]) <= MATCH_S)]
         exact = [x for x in c if x["body"] == r["body"]]
         if exact:
             x = min(exact, key=lambda x: abs(x["t"] - r["t"]))

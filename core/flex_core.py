@@ -972,7 +972,7 @@ DEFAULT_CFG = dict(
     # kgate: decide validity of an ALN page by its fragment check (alpha_header)
     # instead of FEC effort + soft margin. Readability is still judged
     # separately by the printable ratio and english_score.
-    kgate=True,
+    kgate=True, UNVERIFIED_MIN_LEN=20,
 )
 
 
@@ -999,15 +999,24 @@ def _classify(typ, body, pc, cfg):
         pc["legacy_tier"] = t              # what the pre-checksum rule decided
     kok = pc.get("kok") if pc is not None else None
     if cfg.get("kgate", True) and typ == "ALN" and kok is not None:
-        # Checksum decides validity: A = valid with hard FEC only, B = valid but
-        # some word needed soft decoding, C = valid but not readable text
-        # (encrypted / binary payloads), D = failed the check.
-        if not kok:
-            t = "D"
-        elif pr < 0.85 or (cfg["alpha_only"] and en < cfg["ALPHA_EN_OK"]):
-            t = "C"
+        # The checksum decides validity:
+        #   A  checksum passed and the text is readable -- exactly what was sent
+        #   B  checksum failed, but the old rule accepts it and it is long
+        #   C  checksum passed but not readable text (encrypted / binary payload)
+        #   D  checksum failed and short, or rejected by the old rule
+        if kok:
+            if pr < 0.85 or (cfg["alpha_only"] and en < cfg["ALPHA_EN_OK"]):
+                t = "C"
+            else:
+                t = "A"
+        elif t in ("A", "B") and len(body) >= cfg.get("UNVERIFIED_MIN_LEN", 20):
+            # Failed its checksum, so some word is wrong, but it is long and
+            # still reads as text: mostly right, and worth showing. Tier B now
+            # means exactly this -- readable but not verified.
+            t = "B"
         else:
-            t = "B" if pc.get("soft") else "A"
+            # Short text that failed the check is simply wrong ("lOB", "ohq").
+            t = "D"
     return t, pr, en
 
 
@@ -1193,6 +1202,10 @@ class FLEXStream:
             key = (slot, typ, dedup_body(body))
             if key in self.seen:
                 continue
+            if kok:
+                self.seen.add((slot, cap, None))       # a verified copy of this page is out
+            elif (slot, cap, None) in self.seen:
+                continue              # unverified variant of a page already emitted verified
             self.seen.add(key)
             rec = (slot, typ, body, t, pr, en, cap)
             self.pages.append(rec)

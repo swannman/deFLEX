@@ -34,7 +34,7 @@ import receiver_core as RC
 def run_file(cfile, in_rate, carrier, log_path=None):
     """Feed a capture through POCSAGStream exactly as the live path would."""
     lf = open(log_path, "a", buffering=1) if log_path else None
-    ps = P.POCSAGStream(in_rate=in_rate, on_page=RC.make_pocsag_on_page(carrier, lf))
+    ps = P.POCSAGStream(in_rate=in_rate, on_page=RC.make_pocsag_on_page(carrier, lf, P.is_clean_alpha))
     x = np.fromfile(cfile, dtype=np.complex64)
     chunk = int(2.0 * in_rate)
     for i in range(0, len(x), chunk):

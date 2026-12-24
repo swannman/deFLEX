@@ -747,6 +747,42 @@ def parse_alpha(frame, mw1, mw2, j, laddr):
         add(dw >> 14)
     return bytes(chars)
 
+def alpha_header(frame, mw1, mw2, j, laddr):
+    """Header fields and fragment-check result for one alpha message fragment.
+    Arguments are exactly those passed to parse_alpha.
+
+    The first word of an alpha fragment (the word at mw1 for a short address,
+    the second vector word at j+1 for a long one) is a header:
+        bits 0-9   K  fragment check
+        bit  10    C  1 = more fragments of this message follow
+        bits 11-12 F  3 = first fragment, otherwise a rolling continuation number
+        bits 13-18 N  message number
+        bit  19    R  retrieval flag     bit 20  M  maildrop flag
+    K makes the fragment self-checking: split every 21-bit word of the fragment
+    (header included, with K taken as zero) into 8+8+5 bits, add the pieces, and
+    K is the ones' complement of the low 10 bits of that sum. Unlike BCH, which
+    protects one word and can be talked into a wrong codeword by soft decoding,
+    this covers the whole fragment, so a pass means the text is what was sent.
+    Verified on live PSE-area traffic: every fragment decoded with hard BCH
+    alone passes, and soft-decoding miscorrections fail.
+    Returns None if the fragment's words do not lie inside the frame."""
+    if not laddr:
+        idx = list(range(mw1, mw2 + 1))
+    else:
+        idx = [j + 1] + list(range(mw1, mw2))
+    if not idx or min(idx) < 0 or max(idx) >= len(frame):
+        return None
+    hdr = frame[idx[0]]
+    total = 0
+    for n, k in enumerate(idx):
+        w = frame[k] & ~0x3FF if n == 0 else frame[k]
+        total += (w & 0xFF) + ((w >> 8) & 0xFF) + ((w >> 16) & 0x1F)
+    return dict(kok=((total ^ 0x3FF) & 0x3FF) == (hdr & 0x3FF),
+                cont=(hdr >> 10) & 1, frag=(hdr >> 11) & 3, msgno=(hdr >> 13) & 0x3F,
+                retrieval=(hdr >> 19) & 1, maildrop=(hdr >> 20) & 1,
+                laddr=bool(laddr), words=idx)
+
+
 def parse_numeric(frame, mw1, mw2, j, laddr, ptype):
     if not laddr:
         dw = frame[mw1]; mw1 += 1; mw2 += 1
@@ -827,9 +863,11 @@ def parse_frame(frame, conf=None):
             mw1 = mw2 = 0
         if mw1 > 87 or mw2 > 87:
             i += 1; continue
+        hdr = None
         try:
             if is_alpha(ptype):
                 body = parse_alpha(frame, mw1, mw2 - 1, j, laddr)
+                hdr = alpha_header(frame, mw1, mw2 - 1, j, laddr)
             elif is_numeric(ptype):
                 body = parse_numeric(frame, mw1, mw2, j, laddr, ptype)
             elif is_tone(ptype):
@@ -839,7 +877,13 @@ def parse_frame(frame, conf=None):
         except (IndexError, ):
             body = b"<oob>"
         idxs = [j] if is_tone(ptype) else [j] + list(range(mw1, mw2 + 1))
-        pages.append((cap, PAGE_DESC[ptype], body, pconf(idxs)))
+        pc = pconf(idxs)
+        if pc is not None and hdr is not None:
+            # FEC status of exactly the fragment's own words, for tiering
+            sts = [conf[k][0] for k in hdr.pop("words") if 0 <= k < len(conf)]
+            hdr["soft"] = sum(1 for x in sts if x == 3)
+            pc.update(hdr)
+        pages.append((cap, PAGE_DESC[ptype], body, pc))
         i += 1
     return pages
 
@@ -925,11 +969,16 @@ DEFAULT_CFG = dict(
     nocfo=False, inv=False, soft=True, sweep=True, sweep_half=1,
     alpha_only=True, comb=True, mflen=SPB, corr_off=1517.0,
     lpf=12000.0, in_rate=SAMP, MARGIN_OK=0.5, ALPHA_EN_OK=0.60,
+    # kgate: decide validity of an ALN page by its fragment check (alpha_header)
+    # instead of FEC effort + soft margin. Readability is still judged
+    # separately by the printable ratio and english_score.
+    kgate=True,
 )
 
 
 def _classify(typ, body, pc, cfg):
-    """Replica of flex_batch.main()'s tier_of + the pr/en computation around it."""
+    """Grade one page: returns (tier, printable ratio, english score). A/B are
+    trustworthy and readable; C is suspect or unreadable; D is corrupt."""
     pr = sum(1 for c in body if 32 <= c < 127) / len(body)
     en = english_score(body) if cfg["alpha_only"] else 1.0
     if pc is None:
@@ -946,6 +995,19 @@ def _classify(typ, body, pc, cfg):
         t = "C"
     if cfg["alpha_only"] and en < cfg["ALPHA_EN_OK"] and t in ("A", "B"):
         t = "C"
+    if pc is not None:
+        pc["legacy_tier"] = t              # what the pre-checksum rule decided
+    kok = pc.get("kok") if pc is not None else None
+    if cfg.get("kgate", True) and typ == "ALN" and kok is not None:
+        # Checksum decides validity: A = valid with hard FEC only, B = valid but
+        # some word needed soft decoding, C = valid but not readable text
+        # (encrypted / binary payloads), D = failed the check.
+        if not kok:
+            t = "D"
+        elif pr < 0.85 or (cfg["alpha_only"] and en < cfg["ALPHA_EN_OK"]):
+            t = "C"
+        else:
+            t = "B" if pc.get("soft") else "A"
     return t, pr, en
 
 
@@ -1050,9 +1112,28 @@ def decode_window(xb, s0, cfg):
 class FLEXStream:
     """Feed complex baseband (already channelized to one carrier at cfg['in_rate'],
     default 250k) in arbitrary-sized chunks; emits trustworthy A/B alpha pages
-    exactly once each. Use `on_page` callback or read `self.pages` after `flush()`."""
+    exactly once each. Use `on_page` callback or read `self.pages` after `flush()`.
 
-    def __init__(self, cfg=None, window_frames=16, advance_frames=8, on_page=None):
+    Two decode passes run over the same buffer:
+
+      * the WINDOW pass (window_frames / advance_frames): the long overlapped
+        window that locks the frame grid from many sync words. It decides what
+        is recoverable, but a page waits up to a full window for it.
+      * the FAST pass (fast_frames / fast_advance): a short window over the
+        newest few frames, run every `fast_advance` frames. It only emits
+        checksum-verified pages, so whatever it catches is exact and the window
+        pass, which de-duplicates against it, adds only what it missed. Set
+        fast_frames=0 to disable.
+
+    `on_meta`, if given, is called once per distinct alpha fragment with a dict
+    describing it (slot, capcode, fragment flags, checksum result, tiers, text),
+    whether or not the page was emitted -- the record a consumer needs to
+    reassemble fragmented messages or audit what was dropped."""
+
+    SEEN_SLOTS = 256                  # how long de-dup keys are kept, in frame slots
+
+    def __init__(self, cfg=None, window_frames=16, advance_frames=8, on_page=None,
+                 fast_frames=4, fast_advance=2, on_meta=None):
         # 16-frame (30 s) window / 8-frame (15 s) advance: corr_frames' grid_phase
         # locks the frame grid from the sync anchors in the window, so a window
         # needs enough anchors (~16) for its grid to match the whole-capture grid
@@ -1064,31 +1145,78 @@ class FLEXStream:
         self.frame_samp = int(round(FRAME_PERIOD * self.cfg["in_rate"] / FS))
         self.window = window_frames * self.frame_samp
         self.advance = advance_frames * self.frame_samp
+        self.fast_window = fast_frames * self.frame_samp
+        self.fast_adv = max(1, fast_advance) * self.frame_samp
+        self.fast_pos = 0             # absolute index where the next fast window starts
+        self.total = 0                # absolute count of samples fed
         self.on_page = on_page
+        self.on_meta = on_meta
         self.buf = np.empty(0, dtype=np.complex64)
         self._pending = []            # chunks fed but not yet merged into buf
         self._pending_len = 0
         self.base = 0                 # absolute input-rate index of buf[0]
         self.seen = set()             # (slot, typ, dedup_body(body)) already emitted
+        self.meta_seen = set()        # (slot, cap, body) already reported to on_meta
         self.pages = []               # accepted A/B pages (slot, typ, body, tier, pr, en, cap)
+        self.n_pages = 0              # running count (self.pages may be drained by the caller)
+        self.n_fast = 0               # pages first emitted by the fast pass
 
-    def _emit(self, results):
+    def _prune(self, slot):
+        if len(self.seen) > 4096 or len(self.meta_seen) > 8192:
+            lo = slot - self.SEEN_SLOTS
+            self.seen = {k for k in self.seen if k[0] >= lo}
+            self.meta_seen = {k for k in self.meta_seen if k[0] >= lo}
+
+    def _emit(self, results, fast=False):
         for slot, typ, body, pc, cap in results:
             if self.cfg["alpha_only"] and typ not in ("ALN", "SPN"):
                 continue
             if len(body) == 0:
                 continue
             t, pr, en = _classify(typ, body, pc, self.cfg)
+            kok = pc.get("kok") if pc is not None else None
+            if self.on_meta and pc is not None and (kok or pc.get("legacy_tier") in ("A", "B")):
+                mk = (slot, cap, body)
+                if mk not in self.meta_seen:
+                    self.meta_seen.add(mk)
+                    self.on_meta(dict(
+                        slot=slot, cap=cap, typ=typ, tier=t,
+                        legacy_tier=pc.get("legacy_tier"), kok=kok,
+                        frag=pc.get("frag"), cont=pc.get("cont"), msgno=pc.get("msgno"),
+                        long=pc.get("laddr"), soft=pc.get("soft"), failed=pc.get("failed"),
+                        margin=pc.get("margin"), pr=round(pr, 3), en=round(en, 3),
+                        fast=bool(fast), body=body))
             if t not in ("A", "B"):
                 continue
+            if fast and not kok:
+                continue              # the fast pass only emits checksum-exact text
             key = (slot, typ, dedup_body(body))
             if key in self.seen:
                 continue
             self.seen.add(key)
             rec = (slot, typ, body, t, pr, en, cap)
             self.pages.append(rec)
+            self.n_pages += 1
+            self.n_fast += bool(fast)
             if self.on_page:
                 self.on_page(rec)
+            self._prune(slot)
+
+    def _fast(self):
+        """Run the fast pass over every short window that is now complete."""
+        if not self.fast_window:
+            return
+        # If the worker has fallen far behind, skip ahead: the window pass still
+        # covers the skipped frames, and the fast pass exists to be current.
+        newest = self.total - self.fast_window
+        if self.fast_pos < newest - 8 * self.frame_samp:
+            self.fast_pos = newest - (newest - self.fast_pos) % self.fast_adv
+        while self.total >= self.fast_pos + self.fast_window:
+            a = self.fast_pos - self.base
+            if a >= 0:
+                self._emit(decode_window(self.buf[a:a + self.fast_window],
+                                         self.fast_pos, self.cfg), fast=True)
+            self.fast_pos += self.fast_adv
 
     def _drain(self, final=False):
         # Slide a fixed window across the buffer, advancing by `advance` (< window
@@ -1133,6 +1261,10 @@ class FLEXStream:
         s = np.asarray(samples, dtype=np.complex64)
         self._pending.append(s)
         self._pending_len += len(s)
+        self.total += len(s)
+        if self.fast_window and self.total >= self.fast_pos + self.fast_window:
+            self._merge_pending()
+            self._fast()
         # Only merge+drain once enough is buffered to form at least one window;
         # _drain processes only full windows, so batching can't drop a window.
         if len(self.buf) + self._pending_len >= self.window:
@@ -1141,5 +1273,6 @@ class FLEXStream:
 
     def flush(self):
         self._merge_pending()
+        self._fast()
         self._drain(final=True)
         return self.pages

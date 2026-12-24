@@ -26,33 +26,52 @@ import receiver_core as RC
 
 class RingSink(gr.sync_block):
     """complex64 sink -> one or more mp.Queues (drop-oldest per queue). Runs in
-    the parent flowgraph process; the queues carry copied chunks to worker
-    PROCESSES. Multiple queues = one carrier fanned to multiple protocol workers."""
+    the parent flowgraph process; the queues carry copied blocks to worker
+    PROCESSES. Multiple queues = one carrier fanned to several workers (two
+    protocols on one frequency, or a production and a shadow decoder).
+
+    GNU Radio calls work() with whatever it has -- often a few hundred samples --
+    so samples are gathered into blocks of RC.BLOCK_SAMPLES before they are
+    queued. That keeps queue depth meaningful in seconds and cuts per-item
+    overhead. `dropped[i]` counts blocks lost on queue i; `dropped_chunks` is
+    queue 0, the production worker."""
 
     def __init__(self, tag, queues):
         gr.sync_block.__init__(self, name=f"ring_{tag}",
                                in_sig=[np.complex64], out_sig=None)
         self.queues = queues
-        self.dropped_chunks = 0
+        self.dropped = [0] * len(queues)
+        self._parts = []
+        self._have = 0
         self._pw = collections.deque(maxlen=2048)   # recent chunk mean-power -> RSSI/SNR
+
+    @property
+    def dropped_chunks(self):
+        return self.dropped[0]
 
     def work(self, input_items, output_items):
         x = np.asarray(input_items[0], dtype=np.complex64).copy()
         if len(x):
             self._pw.append(float(np.mean(x.real.astype(np.float64)**2 + x.imag.astype(np.float64)**2)))
-        for q in self.queues:
-            try:
-                q.put_nowait(x)
-            except queue.Full:
+            self._parts.append(x)
+            self._have += len(x)
+        if self._have >= RC.BLOCK_SAMPLES:
+            blk = self._parts[0] if len(self._parts) == 1 else np.concatenate(self._parts)
+            self._parts = []
+            self._have = 0
+            for i, q in enumerate(self.queues):
                 try:
-                    q.get_nowait()
-                    self.dropped_chunks += 1
-                except queue.Empty:
-                    pass
-                try:
-                    q.put_nowait(x)
+                    q.put_nowait(blk)
                 except queue.Full:
-                    pass
+                    try:
+                        q.get_nowait()
+                        self.dropped[i] += 1
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(blk)
+                    except queue.Full:
+                        pass
         return len(input_items[0])
 
     def rf_stats(self):
@@ -196,38 +215,63 @@ def build_channelizer(carrier_queues, center, samp_rate, driver, gain=None,
 def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
              driver="sdrplay", log_dir=RC.LOG_DIR, inv=False,
              gain=None, antenna=None, ppm=None, bandwidth=None,
-             fm_carriers=None, fm_base_port=7001):
+             fm_carriers=None, fm_base_port=7001,
+             core_dir=None, meta_dir=None, shadow_core=None, shadow_log=None):
     """Tune one SDR to `center`, channelize, and spawn one worker process per
     (carrier, protocol). Blocks until KeyboardInterrupt. `inv` flips FLEX tone
     polarity for a spectrally-mirrored capture (POCSAG auto-detects polarity).
     gain/antenna/ppm/bandwidth override the per-driver SDR defaults (see
-    build_source)."""
+    build_source).
+
+    core_dir     decoder modules for the production workers (default: this dir)
+    meta_dir     if set, FLEX workers write <carrier>.flexmeta.jsonl there
+    shadow_core  if set, a second worker per (carrier, protocol) runs the
+                 decoders from this directory on the same samples and logs to
+                 shadow_log, so a new decoder can be compared with the
+                 production one on live traffic without affecting it"""
     a = RC.assign(flex_carriers, pocsag_carriers)
     oob = RC.check_in_band(list(a) + list(fm_carriers or []), center, samp_rate)
     if oob:
         raise SystemExit(f"carriers outside the {samp_rate/1e6:.1f} MHz window around "
                          f"{center/1e6:.4f} MHz: {[round(c/1e6, 4) for c in oob]} MHz")
     os.makedirs(log_dir, exist_ok=True)
+    if shadow_core:
+        if not shadow_log:
+            raise SystemExit("--shadow-core needs --shadow-log")
+        os.makedirs(shadow_log, exist_ok=True)
+    if meta_dir:
+        os.makedirs(meta_dir, exist_ok=True)
 
     carrier_queues = {}
     procs = []
     pages = {}                      # (carrier, proto) -> mp.Value
+    spages = {}                     # same, shadow workers
+    prod_procs, shadow_procs = [], []
+    shadow_reported = set()
+
+    def spawn(carrier, proto, cdir, ldir, mdir):
+        q = mp.Queue(maxsize=RC.QUEUE_MAXBLOCKS)
+        pv = mp.Value('i', 0)
+        if proto == "flex":
+            meta = f"{mdir}/{carrier}.flexmeta.jsonl" if mdir else None
+            target, args = RC.flex_worker, (carrier, q, f"{ldir}/{carrier}.flexdec.log", pv, inv, cdir, meta)
+        else:
+            target, args = RC.pocsag_worker, (carrier, q, f"{ldir}/{carrier}.pocsag.log", pv, cdir)
+        p = mp.Process(target=target, args=args, daemon=True)
+        p.start()
+        procs.append(p)
+        (shadow_procs if cdir is shadow_core and shadow_core else prod_procs).append(p)
+        return q, pv
+
     for carrier, protos in a.items():
         qs = []
-        for proto in protos:
-            q = mp.Queue(maxsize=RC.QUEUE_MAXCHUNKS)
-            pv = mp.Value('i', 0)
-            if proto == "flex":
-                target, suffix, extra = RC.flex_worker, "flexdec", (inv,)
-            else:
-                target, suffix, extra = RC.pocsag_worker, "pocsag", ()
-            p = mp.Process(target=target,
-                           args=(carrier, q, f"{log_dir}/{carrier}.{suffix}.log", pv) + extra,
-                           daemon=True)
-            p.start()
-            procs.append(p)
-            pages[(carrier, proto)] = pv
+        for proto in protos:                       # production workers first: queue 0 = production
+            q, pages[(carrier, proto)] = spawn(carrier, proto, core_dir, log_dir, meta_dir)
             qs.append(q)
+        if shadow_core:
+            for proto in protos:
+                q, spages[(carrier, proto)] = spawn(carrier, proto, shadow_core, shadow_log, shadow_log)
+                qs.append(q)
         carrier_queues[carrier] = qs
 
     tb = build_channelizer(carrier_queues, center, samp_rate, driver, gain=gain,
@@ -239,7 +283,9 @@ def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
         print(f"  + {len(fm_carriers)} analog-FM voice channels -> TCP {fm_base_port}-{fm_base_port+len(fm_carriers)-1}", file=sys.stderr, flush=True)
     print(f"receiver LIVE: {driver} @ {center/1e6:.4f} MHz, {samp_rate} S/s -> "
           f"{len(a)} carriers ({nflex} FLEX, {npoc} POCSAG) @ {RC.CHAN_RATE} Hz -> "
-          f"worker PROCESSES numba={RC.F._HAVE_NUMBA}", file=sys.stderr, flush=True)
+          f"worker PROCESSES core={core_dir or RC.CORE_DIR}"
+          + (f" shadow={shadow_core} -> {shadow_log}" if shadow_core else ""),
+          file=sys.stderr, flush=True)
     tb.start()
     try:
         while True:
@@ -247,7 +293,24 @@ def run_live(flex_carriers, pocsag_carriers, center, samp_rate=RC.SAMP_RATE,
             pgs = {f"{c/1e6:.4f}:{pr}": v.value for (c, pr), v in pages.items()}
             drops = {round(c/1e6, 4): tb.rings[c].dropped_chunks for c in carrier_queues}
             rf = {round(c/1e6, 4): tb.rings[c].rf_stats() for c in carrier_queues}
+            # This line is parsed by the watchdog and the metrics pusher: keep its shape.
             print(f"[recv] pages={pgs} dropped={drops} rf={rf}", file=sys.stderr, flush=True)
+            if shadow_core:
+                sp = {f"{c/1e6:.4f}:{pr}": v.value for (c, pr), v in spages.items()}
+                sd = {round(c/1e6, 4): sum(tb.rings[c].dropped[len(a[c]):]) for c in carrier_queues}
+                print(f"[shadow] pages={sp} dropped={sd}", file=sys.stderr, flush=True)
+            for p in shadow_procs:                     # a shadow failure must never touch production
+                if not p.is_alive() and p.pid not in shadow_reported:
+                    shadow_reported.add(p.pid)
+                    print(f"[shadow] worker {p.pid} exited (code {p.exitcode}); production unaffected",
+                          file=sys.stderr, flush=True)
+            dead = [p.pid for p in prod_procs if not p.is_alive()]
+            if dead:
+                # A decode worker died: exit non-zero so systemd restarts the receiver
+                # rather than leaving a carrier silently undecoded.
+                print(f"worker process(es) {dead} exited; stopping receiver", file=sys.stderr, flush=True)
+                tb.stop(); tb.wait()
+                sys.exit(1)
     except KeyboardInterrupt:
         tb.stop(); tb.wait()
         for qs in carrier_queues.values():

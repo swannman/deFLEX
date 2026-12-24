@@ -96,6 +96,8 @@ loop) -> FSC-locked batch slicer -> per-codeword BCH (+Chase soft) ->
 alpha assembly -> english gate.
 """
 import sys
+import collections
+import difflib
 import numpy as np
 from scipy import signal
 
@@ -153,6 +155,30 @@ def is_clean_alpha(text, en_floor=EN_FLOOR_DEFAULT):
 # These three functions are the entire "analog" half of the decoder. After them
 # we are working with a plain real-valued array where the SIGN of each sample is
 # the received bit. Everything downstream is bit-twiddling and error correction.
+
+PRE_RATE = 50000.0     # working rate for the pre-detection channel filter (Hz)
+PRE_CUTOFF = 7500.0    # +/- passband: 4.5 kHz deviation + data sidebands + tuning error
+
+
+def channel_filter(x, in_rate):
+    """Narrow the channel to the POCSAG signal BEFORE the FM demodulator.
+
+    An FM discriminator is a threshold device: its output SNR collapses once
+    the noise in its INPUT bandwidth approaches the signal power, and filtering
+    after the discriminator cannot undo that. The channelizer that feeds us is
+    deliberately wide (cheap taps at the SDR rate; about 35 kHz of noise
+    bandwidth), so demodulating its output directly gives away roughly 4 dB of
+    sensitivity and lets an adjacent 25 kHz channel leak in. Here we decimate
+    to ~50 kHz and low-pass to +/-7.5 kHz, which is all a +/-4.5 kHz, 1200 baud
+    signal occupies. Returns (filtered, new_rate). The filter is applied
+    zero-phase ('same'), so sample timing is unchanged."""
+    dec = max(1, int(round(in_rate / PRE_RATE)))
+    rate = in_rate / dec
+    if dec > 1:
+        x = signal.resample_poly(x, 1, dec)
+    taps = signal.firwin(65, PRE_CUTOFF, fs=rate)
+    return signal.fftconvolve(x, taps, mode="same"), rate
+
 
 def fm_demod(x):
     """FM-demodulate complex baseband -> instantaneous frequency (rad/sample).
@@ -240,39 +266,47 @@ def _decode_word(w, mag32, chase=True):
     return w, False
 
 
+UNKNOWN = ord("?")     # stands in for a character whose bits were lost
+
+
 def _alpha_from_payloads(payload_bits):
     """Reassemble the 7-bit ASCII message text from a run of payload bits.
 
     Each message codeword contributed 20 payload bits (added MSB-first by
-    _scan_bits). Concatenated across codewords, those bits form a continuous
+    _scan_pages). Concatenated across codewords, those bits form a continuous
     stream that POCSAG packs as 7-bit characters, LEAST-significant bit first.
     So we fill an accumulator low-bit-first, emit a char every 7 bits, and skip
     the NUL/EOT codes used purely as end-of-message padding.
 
-    payload_bits: list of message-bit ints (0/1) in transmission order.
-    7-bit chars, LSB first (first bit = char LSB)."""
+    A bit value of -1 marks a bit from a codeword that could not be corrected.
+    Keeping those 20 positions (instead of dropping the codeword) preserves the
+    7-bit alignment of everything after it; any character touching an unknown
+    bit comes out as '?'.
+
+    payload_bits: list of message-bit ints (0/1, or -1 = unknown) in
+    transmission order. 7-bit chars, LSB first (first bit = char LSB)."""
     chars = bytearray()
     acc = 0
     nb = 0
+    unknown = False
     for bit in payload_bits:
-        acc |= (bit & 1) << nb
+        if bit < 0:
+            unknown = True
+        else:
+            acc |= (bit & 1) << nb
         nb += 1
         if nb == 7:
             c = acc & 0x7F
-            if c not in (0x00, 0x04):        # NUL / EOT padding
+            if unknown:
+                chars.append(UNKNOWN)
+            elif c not in (0x00, 0x04):      # NUL / EOT padding
                 chars.append(c)
             acc = 0
             nb = 0
+            unknown = False
     return bytes(chars)
 
 
-# ---------------------------------------------------------------------------
-# SYNCHRONISATION + DECODE
-# ---------------------------------------------------------------------------
-# FSC as a +/-1 vector (bit 1 -> +1, bit 0 -> -1), precomputed once. Correlating
-# a slice of the bit stream against this is just a dot product, and that dot
-# product peaks when the slice equals the FSC -- the basis of both timing
-# selection (_fsc_score) and batch locking (_scan_bits).
 _FSC_PM = np.array([1.0 if (FSC >> (CW_BITS - 1 - i)) & 1 else -1.0
                     for i in range(CW_BITS)], dtype=np.float32)
 
@@ -297,38 +331,81 @@ def _fsc_score(bits):
     return int(np.count_nonzero(corr >= CW_BITS - 4))
 
 
-def decode_demod(y, on_page=None):
+def _fsc_hits(bits):
+    """Bit positions where the stream is within 2 errors of the FSC."""
+    if len(bits) < CW_BITS:
+        return np.empty(0, dtype=np.int64)
+    pm = bits.astype(np.float32) * 2.0 - 1.0
+    corr = np.correlate(pm, _FSC_PM, mode="valid")
+    return np.flatnonzero(corr >= CW_BITS - 4)
+
+
+TX_GAP_BITS = 2 * BAUD     # sync words further apart than this are separate transmissions
+
+
+def decode_demod(y, on_page=None, detail=False):
     """Decode an oversampled, DC-blocked demod into alpha pages.
 
     This is where 'symbol timing recovery' happens, the cheap way. Two unknowns:
     (a) which of the OSR sampling phases is the eye centre, and (b) the FSK
-    POLARITY -- whether a positive demod means bit 1 or bit 0, which depends on
-    whether the SDR tuned above or below the carrier and can flip per capture.
-    We brute-force both: for each phase take every OSR-th sample, try it and its
-    negation, score each with _fsc_score, and keep the (phase, polarity) pair
-    that yields the most clean sync words. Then decode that one stream. Cheaper
-    and more robust than a tracking loop because the FSC re-syncs every batch.
-    Returns list of (address, function, text_bytes, sym_pos)."""
-    best_soft = None
-    best_hits = -1
+    POLARITY -- whether a positive demod means bit 1 or bit 0. We brute-force
+    both: for each phase take every OSR-th sample, try it and its negation, and
+    see where the known sync word (FSC) shows up. No feedback loop is needed
+    because the FSC recurs every batch.
+
+    Timing is chosen PER TRANSMISSION, not once for the whole block. Each time a
+    transmitter keys up its symbol clock lands at an arbitrary offset from our
+    sample grid, so one phase cannot be right for several transmissions at once;
+    a block-wide choice decodes the majority well and the rest half a symbol
+    off. So the sync hits from all phases are grouped into transmissions (runs
+    with no gap longer than TX_GAP_BITS) and each run is decoded with the phase
+    and polarity that found the most sync words inside it.
+
+    Returns list of (address, function, text_bytes, sym_pos), or with
+    detail=True the page dicts of _scan_pages plus 'nbits' (stream length)."""
+    cands = []                                  # (soft stream, FSC hit positions)
     for phase in range(OSR):
         sym = y[phase::OSR]
-        for soft in (sym, -sym):           # both FSK polarities
-            hits = _fsc_score((soft > 0).astype(np.uint8))
-            if hits > best_hits:
-                best_hits = hits
-                best_soft = soft
-    pages = []
-    if best_soft is not None and best_hits > 0:
-        bits = (best_soft > 0).astype(np.uint8)
-        pages = _scan_bits(bits, best_soft)
+        for soft in (sym, -sym):               # both FSK polarities
+            hits = _fsc_hits((soft > 0).astype(np.uint8))
+            if len(hits):
+                cands.append((soft, hits))
+    recs = []
+    if cands:
+        nbits = min(len(soft) for soft, _ in cands)
+        allpos = np.sort(np.concatenate([h for _, h in cands]))
+        runs = []
+        start = prev = int(allpos[0])
+        for p in allpos[1:]:
+            p = int(p)
+            if p - prev > TX_GAP_BITS:
+                runs.append((start, prev))
+                start = p
+            prev = p
+        runs.append((start, prev))
+        for a, b in runs:
+            lo = max(0, a - 2 * CW_BITS)
+            hi = min(nbits, b + (BATCH_CWS + 1) * CW_BITS + 2 * CW_BITS)   # through the last batch
+            best = None
+            for soft, hits in cands:
+                n = int(np.count_nonzero((hits >= a - 8) & (hits <= b + 8)))
+                if n and (best is None or n > best[0]):
+                    best = (n, soft)
+            seg = best[1][lo:hi]
+            for r in _scan_pages((seg > 0).astype(np.uint8), seg):
+                r["pos"] += lo
+                r["end"] += lo
+                r["nbits"] = nbits
+                recs.append(r)
+        recs.sort(key=lambda r: r["pos"])
+    pages = [(r["addr"], r["func"], r["text"], r["pos"]) for r in recs]
     if on_page:
         for p in pages:
             on_page(p)
-    return pages
+    return recs if detail else pages
 
 
-def _scan_bits(bits, soft):
+def _scan_pages(bits, soft):
     """Walk the bit stream, lock onto each batch via the FSC, and parse pages.
 
     This is the protocol state machine. We slide one bit at a time looking for a
@@ -341,36 +418,38 @@ def _scan_bits(bits, soft):
         POCSAG drops those 3 low bits (see the wire-format note up top);
       * a MESSAGE codeword (flag bit = 1) contributes 20 payload bits to the
         current page;
-      * an IDLE word flushes the current page (end of message).
+      * an IDLE word flushes the current page (end of message);
+      * an UNCORRECTABLE codeword inside a message is remembered, and if the
+        message then continues its 20 bits are filled in as unknown so the
+        characters after the gap stay aligned. (If nothing valid follows, the
+        gap was just the end of the transmission and is dropped.)
 
     `soft` (the signed pre-slice samples) gives Chase its per-bit confidence:
     |soft| is large where the symbol sat far from the decision boundary.
 
-    Returns (address, function, text, sym_pos) where sym_pos is the symbol index
-    of the page's address codeword -- used by POCSAGStream to dedup the same
-    physical page seen in two overlapping windows."""
+    Returns one dict per page: addr, func, text, pos (bit index of the address
+    codeword -- used to de-duplicate the same physical page across windows),
+    end (bit index just past its last message codeword), nfail (codewords
+    filled in as unknown) and closed (True if an IDLE or the next address ended
+    it, False if the stream simply ran out)."""
     pages = []
     N = len(bits)
     n = 0
-    # message-assembly state (an alpha page can span frames/batches)
-    cur_addr = None
-    cur_func = 0
-    cur_payload = []
-    cur_pos = 0
+    cur = None
 
-    def flush():
-        nonlocal cur_addr, cur_payload
-        if cur_addr is not None and cur_payload:
-            text = _alpha_from_payloads(cur_payload)
+    def flush(closed):
+        nonlocal cur
+        if cur is not None and cur["payload"]:
+            text = _alpha_from_payloads(cur["payload"])
             if text:
-                pages.append((cur_addr, cur_func, text, cur_pos))
-        cur_addr = None
-        cur_payload = []
+                pages.append(dict(addr=cur["addr"], func=cur["func"], text=text,
+                                  pos=cur["pos"], end=cur["end"],
+                                  nfail=cur["nfail"], closed=closed))
+        cur = None
 
     while n + CW_BITS <= N:
         w = _word_at(bits, n)
         if _hamming32(w, FSC) <= 2:
-            # batch: 16 codewords immediately follow the FSC
             base = n + CW_BITS
             for cw_idx in range(BATCH_CWS):
                 p = base + cw_idx * CW_BITS
@@ -378,94 +457,150 @@ def _scan_bits(bits, soft):
                     break
                 raw = _word_at(bits, p)
                 mag = np.abs(soft[p:p + CW_BITS]) if p + CW_BITS <= len(soft) else None
-                # mag32[b] = reliability of integer bit b (LSB..MSB).
-                # transmit bit i sits at integer bit (31-i); reliability = |soft[p+i]|.
                 mag32 = mag[::-1] if mag is not None and len(mag) == CW_BITS else None
                 word, ok = _decode_word(raw, mag32)
                 if not ok:
+                    if cur is not None:
+                        cur["pend"] += 1
                     continue
                 if word == IDLE:
-                    flush()
+                    flush(True)
                     continue
                 flag = (word >> 31) & 1
                 if flag == 0:                       # address codeword
-                    flush()
+                    flush(True)
                     addr18 = (word >> 13) & 0x3FFFF
-                    func = (word >> 11) & 0x3
                     frame = cw_idx // 2             # 0..7
-                    cur_addr = (addr18 << 3) | frame
-                    cur_func = func
-                    cur_payload = []
-                    cur_pos = p
-                else:                               # message codeword
-                    if cur_addr is not None:
-                        for b in range(30, 10, -1):  # bits 30..11, MSB first
-                            cur_payload.append((word >> b) & 1)
+                    cur = dict(addr=(addr18 << 3) | frame, func=(word >> 11) & 0x3,
+                               payload=[], pos=p, end=p + CW_BITS, nfail=0, pend=0)
+                elif cur is not None:               # message codeword
+                    if cur["pend"]:
+                        cur["payload"].extend([-1] * (20 * cur["pend"]))
+                        cur["nfail"] += cur["pend"]
+                        cur["pend"] = 0
+                    for b in range(30, 10, -1):     # bits 30..11, MSB first
+                        cur["payload"].append((word >> b) & 1)
+                    cur["end"] = p + CW_BITS
             n = base + BATCH_CWS * CW_BITS
         else:
             n += 1
-    flush()
+    flush(False)
     return pages
 
 
-# ---------------------------------------------------------------------------
-# TOP-LEVEL ENTRY POINTS
-# ---------------------------------------------------------------------------
+def _scan_bits(bits, soft):
+    """Tuple form of _scan_pages: (address, function, text, sym_pos)."""
+    return [(r["addr"], r["func"], r["text"], r["pos"]) for r in _scan_pages(bits, soft)]
 
-def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None):
-    """Full pipeline from complex baseband to alpha pages -- the four front-end
-    steps from the primer, in order: FM demod -> resample to OSR/symbol ->
-    DC-block -> phase-search + frame parse.
-    Returns list of (address, function, text, sym_pos)."""
+
+def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, detail=False):
+    """Full pipeline from complex baseband to alpha pages: channel filter ->
+    FM demod -> resample to OSR/symbol -> DC-block -> phase-search + frame
+    parse. Returns list of (address, function, text, sym_pos); with detail=True
+    the page dicts of _scan_pages."""
+    if prefilter:
+        x, in_rate = channel_filter(x, in_rate)
     d = fm_demod(x)
     y = _decimate_to_osr(d, in_rate)
     y = _dc_block(y)
-    return decode_demod(y, on_page=on_page)
+    return decode_demod(y, on_page=on_page, detail=detail)
 
-
-
-
-# ---------------------------------------------------------------------------
-# Streaming interface (POCSAGStream) -- the live overlap-save wrapper around
-# the decode functions above. Pure numpy (no GNU Radio); the receiver imports
-# it from here.
-# ---------------------------------------------------------------------------
 
 class POCSAGStream:
     """Feed complex baseband (one carrier @ in_rate, default 250k) in arbitrary
     chunks; emits alpha pages once each via on_page(addr, func, text) or read
     self.pages after flush(). Sibling of the FLEX FLEXStream (in flex_core.py).
 
-    Unlike FLEX (frame-periodic on a shared clock) POCSAG has no global slot, so
-    we slide an overlapped window over the buffer and re-run the validated batch
-    decode per window. Exactly-once emission comes from overlap-save: a window
-    only emits pages whose address codeword starts within its first `advance`
-    symbols, so every emitted page has the full (window - advance) overlap left
-    to contain its message. With overlap >= the longest transmission, no page is
-    truncated at an edge and none lands in two windows' emit regions -- so no
-    de-dup is needed. The final flush emits its whole tail."""
+    Two passes run over the same buffer:
+
+      * the WINDOW pass (window_s / advance_s) slides a long overlapped window
+        and emits pages whose address codeword starts within its first
+        `advance` seconds, so each has the whole overlap left to contain its
+        message. This is the pass that decides what is recoverable, but a page
+        waits up to a full window for it.
+      * the FAST pass (fast_s / fast_step_s) re-decodes the newest few seconds
+        every step and emits a page as soon as it is complete -- ended by an
+        IDLE or the next address, or followed by a second of nothing -- provided
+        every one of its codewords decoded. That cuts the delay from tens of
+        seconds to about one. Set fast_s=0 to disable.
+
+    Both passes see the same transmission, so emissions are de-duplicated: a
+    page is dropped if the same address was already emitted within DEDUP_S
+    seconds of air time with the same (or nearly the same) text."""
+
+    DEDUP_S = 1.5         # same address + similar text this close in air time = same page
+    SIMILAR = 0.85        # difflib ratio above which two texts are one page
+    SILENCE_BITS = 1200   # an open page with this much stream after it is finished
+    FAST_GUARD_BITS = 240  # ignore fast-pass pages starting this close to the window edge
 
     def __init__(self, in_rate=IN_RATE_DEFAULT, window_s=30.0, advance_s=25.0,
-                 on_page=None):
+                 on_page=None, fast_s=6.0, fast_step_s=1.0, prefilter=True):
         self.in_rate = in_rate
         self.window = int(window_s * in_rate)
         self.advance = int(advance_s * in_rate)
         self.advance_syms = int(advance_s * BAUD)   # emit cutoff (symbol units)
+        self.fast_window = int(fast_s * in_rate)
+        self.fast_step = max(1, int(fast_step_s * in_rate))
+        self.fast_pos = 0              # absolute index where the next fast window starts
+        self.total = 0                 # absolute count of samples fed
+        self.prefilter = prefilter
         self.on_page = on_page
         self.buf = np.empty(0, dtype=np.complex64)
         self._pending = []
         self._pending_len = 0
         self.base = 0                  # absolute input-sample index of buf[0]
         self.pages = []                # (addr, func, text)
+        self.n_pages = 0               # running count (self.pages may be drained by the caller)
+        self.n_fast = 0                # pages first emitted by the fast pass
+        self._recent = collections.deque()   # (air_time_s, addr, text) of emitted pages
 
-    def _emit(self, win_pages, emit_all):
-        for addr, func, text, pos in win_pages:
-            if not emit_all and pos >= self.advance_syms:
+    def _is_dup(self, t, addr, text):
+        while self._recent and self._recent[0][0] < t - 120.0:
+            self._recent.popleft()
+        for t0, a0, x0 in self._recent:
+            if a0 == addr and abs(t0 - t) <= self.DEDUP_S and (
+                    x0 == text or
+                    difflib.SequenceMatcher(None, x0, text).ratio() >= self.SIMILAR):
+                return True
+        return False
+
+    def _emit_one(self, r, s0, fast):
+        t = s0 / self.in_rate + r["pos"] / BAUD      # air time of the address codeword
+        if self._is_dup(t, r["addr"], r["text"]):
+            return
+        self._recent.append((t, r["addr"], r["text"]))
+        rec = (r["addr"], r["func"], r["text"])
+        self.pages.append(rec)
+        self.n_pages += 1
+        self.n_fast += bool(fast)
+        if self.on_page:
+            self.on_page(rec)
+
+    def _decode(self, x):
+        return decode_baseband(x, self.in_rate, prefilter=self.prefilter, detail=True)
+
+    def _emit(self, recs, emit_all, s0):
+        for r in recs:
+            if not emit_all and r["pos"] >= self.advance_syms:
                 continue               # overlap region: the next window emits it
-            rec = (addr, func, text)
-            self.pages.append(rec)
-            if self.on_page:
-                self.on_page(rec)
+            self._emit_one(r, s0, fast=False)
+
+    def _fast(self):
+        """Run the fast pass over every short window that is now complete."""
+        if not self.fast_window:
+            return
+        newest = self.total - self.fast_window
+        if self.fast_pos < newest - 8 * self.fast_step:    # fell behind: skip ahead
+            self.fast_pos = newest - (newest - self.fast_pos) % self.fast_step
+        while self.total >= self.fast_pos + self.fast_window:
+            a = self.fast_pos - self.base
+            if a >= 0:
+                for r in self._decode(self.buf[a:a + self.fast_window]):
+                    done = r["closed"] or r["nbits"] - r["end"] >= self.SILENCE_BITS
+                    edge = r["pos"] < self.FAST_GUARD_BITS and self.fast_pos > 0
+                    if done and not edge and r["nfail"] == 0:
+                        self._emit_one(r, self.fast_pos, fast=True)
+            self.fast_pos += self.fast_step
 
     def _merge_pending(self):
         if not self._pending:
@@ -481,20 +616,17 @@ class POCSAGStream:
             if not final:
                 if have < self.window:
                     return
-                self._emit(decode_baseband(self.buf[:self.window], self.in_rate),
-                           emit_all=False)
+                self._emit(self._decode(self.buf[:self.window]), False, self.base)
                 self.buf = self.buf[self.advance:]
                 self.base += self.advance
             else:
                 if have <= self.window:    # tail fits one window -> emit all of it
                     if have:
-                        self._emit(decode_baseband(self.buf, self.in_rate),
-                                   emit_all=True)
+                        self._emit(self._decode(self.buf), True, self.base)
                     self.buf = self.buf[have:]
                     self.base += have
                     return
-                self._emit(decode_baseband(self.buf[:self.window], self.in_rate),
-                           emit_all=False)
+                self._emit(self._decode(self.buf[:self.window]), False, self.base)
                 self.buf = self.buf[self.advance:]
                 self.base += self.advance
 
@@ -502,11 +634,16 @@ class POCSAGStream:
         s = np.asarray(samples, dtype=np.complex64)
         self._pending.append(s)
         self._pending_len += len(s)
+        self.total += len(s)
+        if self.fast_window and self.total >= self.fast_pos + self.fast_window:
+            self._merge_pending()
+            self._fast()
         if len(self.buf) + self._pending_len >= self.window:
             self._merge_pending()
             self._drain(final=False)
 
     def flush(self):
         self._merge_pending()
+        self._fast()
         self._drain(final=True)
         return self.pages

@@ -68,6 +68,13 @@ def main():
                     help="invert FLEX tone polarity for a spectrally-mirrored capture "
                          "(POCSAG auto-detects polarity, so this only affects FLEX)")
     ap.add_argument("--log", help=f"log directory (default {R.LOG_DIR})")
+    ap.add_argument("--core", help="directory of decoder modules for the production "
+                                   "workers (default: core/)")
+    ap.add_argument("--meta", help="directory for FLEX fragment-metadata sidecar files "
+                                   "(<carrier>.flexmeta.jsonl); off if not given")
+    ap.add_argument("--shadow-core", help="also run the decoders from this directory on the "
+                                          "same samples, logging to --shadow-log")
+    ap.add_argument("--shadow-log", help="log directory for --shadow-core workers")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the channelization plan and exit (no SDR access)")
     args = ap.parse_args()
@@ -92,7 +99,9 @@ def main():
                           driver=args.driver, log_dir=args.log or R.LOG_DIR,
                           inv=args.inv, gain=gain, antenna=args.antenna,
                           ppm=args.ppm, bandwidth=args.bandwidth,
-                          fm_carriers=fm, fm_base_port=args.fm_base_port)
+                          fm_carriers=fm, fm_base_port=args.fm_base_port,
+                          core_dir=args.core, meta_dir=args.meta,
+                          shadow_core=args.shadow_core, shadow_log=args.shadow_log)
 
 
 if __name__ == "__main__":

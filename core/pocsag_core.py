@@ -395,11 +395,19 @@ def decode_demod(y, on_page=None, detail=False, trim_bits=0):
         for a, b in runs:
             lo = max(0, a - 2 * CW_BITS)
             hi = min(nbits, b + (BATCH_CWS + 1) * CW_BITS + 2 * CW_BITS)   # through the last batch
+            # Most sync words wins. Early in a transmission several phases tie on
+            # one sync word each; break the tie by eye opening -- sampled at the
+            # symbol centre the signal sits near its full +/- level, sampled
+            # near a transition it is small, so the larger mean |sample| is the
+            # better-centred phase.
             best = None
             for soft, hits in cands:
                 n = int(np.count_nonzero((hits >= a - 8) & (hits <= b + 8)))
-                if n and (best is None or n > best[0]):
-                    best = (n, soft)
+                if not n:
+                    continue
+                key = (n, float(np.mean(np.abs(soft[lo:hi]))))
+                if best is None or key > best[0]:
+                    best = (key, soft)
             seg = best[1][lo:hi]
             for r in _scan_pages((seg > 0).astype(np.uint8), seg):
                 r["pos"] += lo

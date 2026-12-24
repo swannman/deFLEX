@@ -10,11 +10,15 @@ that multimon renders as noise.
 
 - **FLEX and POCSAG.** FLEX at 1600 and 3200 baud, 2- and 4-level FSK, mode
   auto-detected per frame; POCSAG-1200 alpha.
-- **Garbage-free alpha output.** A 4-FSK matched-filter detector feeds BCH(31,21)
-  forward error correction with Chase soft-decision decoding, so a decoded body is
-  either correct or not emitted — never the half-corrupted text multimon prints.
-- **Per-page confidence tiers (A/B/C/D)** fused from BCH status and a
-  FEC-independent soft margin, so a consumer can trust the A/B set outright.
+- **Checksum-verified alpha output.** A 4-FSK matched-filter detector feeds
+  BCH(31,21) forward error correction with Chase soft-decision decoding, and each
+  FLEX alpha fragment is then validated against its own built-in check field, so
+  a tier-A page is exactly what was sent.
+- **Per-page tiers (A/B/C/D).** A = verified and readable, B = readable but not
+  verified, C = valid but not readable text, D = corrupt.
+- **Low latency.** A fast pass logs FLEX pages within a few seconds and POCSAG
+  pages about a second after they end, while the long overlapped window still
+  recovers the weak ones.
 - **Strong weak-carrier recovery.** A matched-filter sync correlator plus a
   periodic frame-grid comb pull clean pages off carriers well into the noise.
 - **Live multi-carrier, multi-protocol reception.** A harness tunes one SDR,
@@ -62,6 +66,8 @@ core/               importable library modules
   receiver_sdr.py     SoapySDR source + channelization (the one GNU-Radio module)
 viewer/             web text feed: tails the decode logs, streams to browsers
 viewer-map/         web incident map: geolocates dispatch pages onto a live map
+core_stable/        the decoder as last promoted to production (reference for A/B runs)
+tools/              shadow_compare.py: compare production and shadow decode logs
 docs/               decoder.md (how decoding works), receiver.md (the live receiver)
 ```
 

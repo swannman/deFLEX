@@ -79,10 +79,16 @@ that copies its baseband across a queue to each decode worker.
   does not — so threads would serialize and only the busiest carrier would keep up.
   One OS process per (carrier, protocol) gives each its own GIL, so decode
   parallelizes across cores for real.
-- **Backpressure.** `RingSink` copies each block into a **bounded** `mp.Queue`
-  with **drop-oldest on overflow**, so a slow decode can never back-pressure the
-  shared flowgraph (and thus the SDR). The queue holds one overlapped-window decode
-  burst's worth of input so it drains between bursts.
+- **Backpressure.** `RingSink` gathers samples into 0.1 s blocks and puts them
+  on a **bounded** `mp.Queue` with **drop-oldest on overflow**, so a slow decode
+  can never back-pressure the shared flowgraph (and thus the SDR). The queue
+  holds 60 s of signal: a window decode holds the worker for several seconds and
+  the queue has to absorb that. Drops are counted and reported in the `[recv]`
+  line; in normal operation the count stays at zero.
+- **Bounded memory.** The worker counts pages rather than keeping them and trims
+  old de-duplication keys, so its memory does not grow with uptime.
+- **Worker death is fatal.** If a production decode worker exits, the receiver
+  exits non-zero so the service manager restarts it.
 - Each worker coalesces any queue backlog into a single `feed()` so the
   overlapped-window scheduler always sees large contiguous blocks.
 
@@ -91,6 +97,51 @@ The plumbing (RingSink, channelizer, workers) lives in `core/receiver_sdr.py`
 shared by the harness and both single-carrier receivers.
 
 ---
+
+## Latency: the fast pass
+
+The overlapped window is what makes weak pages recoverable, but on its own it
+means a page is only logged when the window it falls in completes: up to 30 s
+for POCSAG and 60 s for FLEX. Each stream decoder therefore also runs a short
+**fast pass** over the newest few seconds:
+
+- **FLEX** re-decodes the newest 4 frames every 2 frames and emits only pages
+  whose fragment checksum passes, so the text is exact.
+- **POCSAG** re-decodes the newest 6 s every second and emits a page once it is
+  complete (ended by an idle word or the next address, or followed by a second
+  of nothing), every codeword decoded, and the text passes the readability gate.
+
+The window pass still runs and de-duplicates against the fast pass, so it adds
+only what the fast pass missed. Typical delay drops to a few seconds for FLEX
+and about a second after the end of the page for POCSAG.
+
+## Fragment metadata
+
+With `--meta DIR`, each FLEX worker appends one JSON object per distinct alpha
+fragment to `DIR/<carrier>.flexmeta.jsonl`: `slot`, `cap`, `tier`,
+`legacy_tier`, `kok` (checksum result), `frag`, `cont`, `msgno`, `long`,
+`fast`, and the text. It includes valid fragments that were not logged because
+they are not readable. Join it to the main log on `(carrier, slot, cap)` to
+reassemble fragmented messages exactly instead of guessing from the text. The
+main log line format is unchanged.
+
+## Comparing two decoder versions on live signal
+
+`--core DIR` selects the decoder modules the production workers import, and
+`--shadow-core DIR --shadow-log DIR` starts a second worker per carrier that
+runs another version on the same samples and logs elsewhere. A shadow worker
+failing never affects production. `core_stable/` holds the decoder as last
+promoted, so a change in `core/` can be run in shadow against it:
+
+```bash
+python3 start_receiver.py --flex 929.6125 --core core_stable \
+        --shadow-core core --shadow-log /var/log/flex-shadow
+python3 tools/shadow_compare.py /var/log/flex /var/log/flex-shadow
+```
+
+`shadow_compare.py` pairs pages by capcode and time (and frame slot for FLEX)
+and reports identical text, differing text (which side is longer or cleaner),
+pages only one side logged, and how much earlier the shadow logged them.
 
 ## Configuration
 
@@ -105,7 +156,7 @@ capture window. Key fixed parameters (in `core/receiver_core.py`):
 | Sample rate | **2.5 MS/s** (default) | `/10 → 250000`, one integer decimation factor |
 | Window / advance | **32 / 28 frames** | ≥16 reproduces the batch result; 4-frame overlap margin |
 | Pages emitted | **ALN only** | other page types are dropped before logging |
-| Log line | `FLEX|<carrier>|…` | both protocols write the same shape so the viewer is unchanged; POCSAG puts its real RIC in the dedup field, FLEX a fixed `0` |
+| Log line | `FLEX|<carrier>|<slot>|<tier>|<capcode>|ALN|<body>` | both protocols write the same shape so the viewer is unchanged; POCSAG writes slot `0` and tier `A` |
 | Gain | sdrplay: manual RFGR/IFGR; else AGC | the 900 MHz FLEX setup is validated with manual gain |
 
 **Channel-select filter.** The per-carrier filter uses a wide (60 kHz) transition

@@ -108,18 +108,38 @@ messages.
 
 ## Confidence tiers (A/B/C/D)
 
-Every page is graded, never hard-dropped, by fusing two independent signals: the
-per-word **BCH status** (clean / corrected / chase / failed) and a
-**FEC-independent soft margin** (the normalized mean matched-filter decision
-margin).
+Every alphanumeric fragment carries its own check field. The first word of the
+fragment (the word at the start of the message field for a short address, the
+second vector word for a long one) holds a 10-bit value K, chosen so that the
+fragment is self-checking: split each 21-bit word of the fragment (the header
+included, with K taken as zero) into 8 + 8 + 5 bits, add the pieces, and K is the
+ones' complement of the low 10 bits of the sum. `alpha_header()` computes it.
 
-- **A** — all words verified clean.
-- **B** — FEC-corrected but healthy (good margin).
-- **C** — low margin or low printable ratio.
-- **D** — contains an uncorrectable word.
+That is a stronger test than anything the FEC can offer. BCH protects one word
+at a time, and soft decoding will turn a destroyed word into *some* valid
+codeword more often than not; the fragment check covers the whole message, so a
+pass means the text is what was sent. On live traffic every fragment decoded
+with hard BCH alone passes, on both short and long addresses, and the short
+junk pages the earlier rule let through ("lOB", "ohq") fail.
 
-The **A+B** set is the trustworthy output: each such page is BCH/Chase-validated
-and reads as real text.
+The tiers for an ALN page are therefore:
+
+- **A** — checksum passed and the text is readable. Exactly what was sent.
+- **B** — checksum failed, but the page is at least 20 characters, every word
+  decoded, and it reads as text: mostly right, not verified.
+- **C** — checksum passed but the body is not readable text (encrypted or
+  binary payloads, which are most of the traffic on some carriers).
+- **D** — checksum failed and short, or rejected outright.
+
+**A+B** is what the receiver logs. Readability is still judged separately by
+the printable ratio and `english_score`; validity no longer depends on it. Page
+types other than ALN keep the earlier grading by per-word BCH status and soft
+margin (`legacy_tier` in the metadata records that grade for ALN too).
+
+The header word also says how the fragment fits into a longer message:
+`frag` (3 = first fragment, otherwise a rolling continuation number), `cont`
+(1 = more fragments follow) and `msgno`. The receiver can write these, with the
+checksum result, to a per-carrier metadata file (see `receiver.md`).
 
 ---
 
@@ -198,11 +218,25 @@ unbounded stream rather than a fixed window (see [`receiver.md`](receiver.md)).
 ## POCSAG
 
 POCSAG decoding (`core/pocsag_core.py`, `pocsag_batch.py`) is simpler: a 2-FSK
-front end (FM-demod → best-of-8 sampling phase chosen by sync correlation), a
-fixed frame structure locked to the 32-bit frame-sync codeword, the **same**
-BCH(31,21) + Chase FEC from `paging_core`, and the **same** `english_score`
-readability gate. There are no per-frame mode/timing sweeps or confidence tiers to
-configure — a page either passes the readability gate or it doesn't.
+front end, a fixed frame structure locked to the 32-bit frame-sync codeword, the
+**same** BCH(31,21) + Chase FEC from `paging_core`, and the **same**
+`english_score` readability gate. There are no confidence tiers — a page either
+passes the readability gate or it doesn't. Four details matter:
+
+- **Channel filter before the discriminator.** The baseband is decimated to
+  ~50 kHz and low-passed to ±7.5 kHz *before* FM demodulation. An FM
+  discriminator is a threshold device, so noise it is allowed to see cannot be
+  filtered out afterwards; against a 35 kHz-wide channelizer output this is
+  worth about 4 dB of sensitivity in simulation.
+- **Timing per transmission.** The best of 8 sampling phases (and the FSK
+  polarity) is chosen separately for each run of sync words, because every
+  key-up lands at a different offset from the sample grid.
+- **Gaps keep their place.** If a message codeword cannot be corrected and the
+  message continues, its 20 bits are kept as unknown, so later characters stay
+  aligned and the affected ones print as `?`.
+- **No checksum.** POCSAG has no message-level check, and BCH with soft decoding
+  will accept most noise as a valid codeword, so the readability gate is the only
+  defence against junk and a corrupted codeword can still split or garble a page.
 
 ---
 

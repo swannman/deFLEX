@@ -7,4 +7,4 @@ core --shadow-log DIR`), so a change to the decoder can be compared against the
 proven one on live traffic before it is promoted. See `docs/receiver.md`.
 
 Do not edit these files. Replace them wholesale from `../core` when a new
-version is promoted. Last promoted: 2026-12-24.
+version is promoted. Last promoted: 2026-12-25 (FLEX checksum repair, POCSAG copy voting).

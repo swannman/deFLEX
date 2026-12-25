@@ -124,7 +124,8 @@ junk pages the earlier rule let through ("lOB", "ohq") fail.
 
 The tiers for an ALN page are therefore:
 
-- **A** — checksum passed and the text is readable. Exactly what was sent.
+- **A** — checksum passed and the text is readable. Exactly what was sent, or
+  (see *Repair* below) what was sent with a small chance of error.
 - **B** — checksum failed, but the page is at least 20 characters, every word
   decoded, and it reads as text: mostly right, not verified.
 - **C** — checksum passed but the body is not readable text (encrypted or
@@ -135,6 +136,21 @@ The tiers for an ALN page are therefore:
 the printable ratio and `english_score`; validity no longer depends on it. Page
 types other than ALN keep the earlier grading by per-word BCH status and soft
 margin (`legacy_tier` in the metadata records that grade for ALN too).
+
+**Repair.** A failed check means at least one word of the fragment is wrong,
+and the likeliest culprits are the words the FEC worked hardest on. For a
+fragment that is nearly right (at most two soft-decoded words, at most one
+uncorrectable), `repair_fragment()` swaps those words for their runner-up soft
+decodes (`word_candidates()`), cheapest first, single swaps then pairs, until
+the check passes. It stops after four trials: the check is only 10 bits, so
+every extra trial is another 1-in-1024 chance of an accidental pass, and in
+simulation more trials add few right answers and many wrong ones. Noisy
+fragments are refused outright, because for them an accidental pass is the only
+kind available. A repaired page is graded like any other that passes; the
+metadata records `repaired` (the trial that succeeded) and `repair_control`
+(whether the same search would have passed a deliberately wrong check value,
+which gives a running measure of the accidental-pass rate). In simulation 1-4%
+of repairs at moderate noise are wrong.
 
 The header word also says how the fragment fits into a longer message:
 `frag` (3 = first fragment, otherwise a rolling continuation number), `cont`
@@ -234,9 +250,16 @@ passes the readability gate or it doesn't. Four details matter:
 - **Gaps keep their place.** If a message codeword cannot be corrected and the
   message continues, its 20 bits are kept as unknown, so later characters stay
   aligned and the affected ones print as `?`.
+- **Copies vote.** Dispatch systems page one message to several addresses back
+  to back. Pages that agree on at least 75% of their confidently decoded
+  codewords are treated as copies, and a codeword one copy decoded weakly (soft
+  decode, two-bit correction, or missing) is replaced by the value another copy
+  decoded with hard-decision confidence (`vote_copies()`). A confidently decoded
+  codeword is never overridden, so copies that really differ stay different.
 - **No checksum.** POCSAG has no message-level check, and BCH with soft decoding
-  will accept most noise as a valid codeword, so the readability gate is the only
-  defence against junk and a corrupted codeword can still split or garble a page.
+  will accept most noise as a valid codeword, so for a message sent once the
+  readability gate is the only defence against junk, and a corrupted codeword
+  can still split or garble a page.
 
 ---
 

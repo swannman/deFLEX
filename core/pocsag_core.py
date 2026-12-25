@@ -256,14 +256,28 @@ def _decode_word(w, mag32, chase=True):
     allowed to fix more errors by trusting that the lowest-confidence bits are
     the likely culprits. `ok` is False only if both give up -- a genuinely
     corrupted word we must drop. (Both routines are paging_core's, shared with FLEX.)"""
+    cw, q = _decode_word_q(w, mag32, chase)
+    return cw, q > 0
+
+
+# How much a decoded codeword can be trusted, highest first. Hard BCH with no or
+# one corrected bit is nearly always right; a two-bit correction is right most
+# of the time; a soft (Chase) decode of a word hard BCH rejected is a guess that
+# is often wrong; 0 means nothing decoded.
+Q_CLEAN, Q_ONE, Q_TWO, Q_SOFT, Q_FAIL = 4, 3, 2, 1, 0
+
+
+def _decode_word_q(w, mag32, chase=True):
+    """Like _decode_word but returns (corrected_word, quality) with quality one
+    of Q_CLEAN / Q_ONE / Q_TWO / Q_SOFT / Q_FAIL."""
     cw, nerr = PC.bch3121(w)
     if nerr >= 0:
-        return cw, True
+        return cw, (Q_CLEAN, Q_ONE, Q_TWO)[nerr]
     if chase and mag32 is not None:
         cw, metric = PC.bch3121_chase(w, mag32, L=4)
         if metric >= 0:
-            return cw, True
-    return w, False
+            return cw, Q_SOFT
+    return w, Q_FAIL
 
 
 UNKNOWN = ord("?")     # stands in for a character whose bits were lost
@@ -307,6 +321,93 @@ def _alpha_from_payloads(payload_bits):
     return bytes(chars)
 
 
+def _text_from_cws(cws):
+    """Message text from (payload20, quality) codewords; -1 payloads are unknown."""
+    bits = []
+    for v, _ in cws:
+        if v < 0:
+            bits.extend([-1] * 20)
+        else:
+            bits.extend((v >> b) & 1 for b in range(19, -1, -1))   # MSB first
+    return _alpha_from_payloads(bits)
+
+
+VOTE_SPAN_BITS = 30 * BAUD   # copies of one message arrive within this much air time
+VOTE_MIN_CWS = 3             # too short to tell copies from coincidence
+VOTE_AGREE = 0.75            # fraction of trusted codewords two pages must share to be copies
+
+
+def _copies(a, b):
+    """Are pages a and b copies of one message (sent to different addresses)?
+    They are if, over the codewords both decoded with some confidence, at least
+    VOTE_AGREE match position for position. Lengths may differ: a transmission
+    that was cut short is compared over what it has."""
+    n = min(len(a["cws"]), len(b["cws"]))
+    if n < VOTE_MIN_CWS or abs(a["pos"] - b["pos"]) > VOTE_SPAN_BITS:
+        return False
+    both = same = 0
+    for (va, qa), (vb, qb) in zip(a["cws"], b["cws"]):
+        if qa >= Q_TWO and qb >= Q_TWO:
+            both += 1
+            same += va == vb
+    return both >= VOTE_MIN_CWS and same >= VOTE_AGREE * both
+
+
+def vote_copies(recs):
+    """Repair weak codewords using other copies of the same message.
+
+    Dispatch systems page one message to several addresses back to back, so the
+    same message codewords go out three, five, nine times. POCSAG has no
+    message checksum, and a soft-decoded codeword is often wrong, which is where
+    garbled characters come from -- but each copy is garbled in a different
+    place. So pages that are evidently copies of one another (see _copies) are
+    compared position by position, and where one copy's codeword is weak (soft
+    decoded, two-bit corrected, or missing) and another copy has that position
+    with hard-decision confidence (clean or one corrected bit), the weak one is
+    replaced. A codeword decoded with hard-decision confidence is never
+    overridden, so copies that genuinely differ stay different. Text is rebuilt
+    for every page that changed; returns the number of codewords replaced."""
+    fixed = 0
+    recs = [r for r in recs if r.get("cws")]
+    groups = []                                   # lists of mutually-copy pages
+    for r in recs:
+        for g in groups:
+            if _copies(g[0], r):
+                g.append(r)
+                break
+        else:
+            groups.append([r])
+    for g in groups:
+        if len(g) < 2:
+            continue
+        depth = max(len(r["cws"]) for r in g)
+        for i in range(depth):
+            tally = {}                             # value -> number of high-confidence copies
+            for r in g:
+                if i < len(r["cws"]):
+                    v, q = r["cws"][i]
+                    if q >= Q_ONE:
+                        tally[v] = tally.get(v, 0) + 1
+            if not tally:
+                continue
+            best, votes = max(tally.items(), key=lambda kv: kv[1])
+            if sum(1 for n in tally.values() if n == votes) > 1:
+                continue                           # trusted copies disagree: leave it
+            for r in g:
+                if i < len(r["cws"]):
+                    v, q = r["cws"][i]
+                    if v != best and q <= Q_TWO:
+                        r["cws"] = list(r["cws"])
+                        r["cws"][i] = (best, Q_ONE)
+                        r["voted"] = r.get("voted", 0) + 1
+                        fixed += 1
+        for r in g:
+            if r.get("voted"):
+                r["text"] = _text_from_cws(r["cws"])
+                r["nfail"] = sum(1 for v, _ in r["cws"] if v < 0)
+    return fixed
+
+
 _FSC_PM = np.array([1.0 if (FSC >> (CW_BITS - 1 - i)) & 1 else -1.0
                     for i in range(CW_BITS)], dtype=np.float32)
 
@@ -343,7 +444,7 @@ def _fsc_hits(bits):
 TX_GAP_BITS = 2 * BAUD     # sync words further apart than this are separate transmissions
 
 
-def decode_demod(y, on_page=None, detail=False, trim_bits=0):
+def decode_demod(y, on_page=None, detail=False, trim_bits=0, vote=True):
     """Decode an oversampled, DC-blocked demod into alpha pages.
 
     This is where 'symbol timing recovery' happens, the cheap way. Two unknowns:
@@ -366,6 +467,9 @@ def decode_demod(y, on_page=None, detail=False, trim_bits=0):
     the edge), and a corrupted codeword there can decode as an address or IDLE
     and close a page that is in fact still arriving. A caller that will see the
     same signal again in a later, longer block should trim.
+
+    With `vote`, copies of one message sent to several addresses are used to
+    repair each other's weak codewords (vote_copies).
 
     Returns list of (address, function, text_bytes, sym_pos), or with
     detail=True the page dicts of _scan_pages plus 'nbits' (stream length)."""
@@ -415,6 +519,8 @@ def decode_demod(y, on_page=None, detail=False, trim_bits=0):
                 r["nbits"] = nbits
                 recs.append(r)
         recs.sort(key=lambda r: r["pos"])
+        if vote:
+            vote_copies(recs)
     pages = [(r["addr"], r["func"], r["text"], r["pos"]) for r in recs]
     if on_page:
         for p in pages:
@@ -447,8 +553,9 @@ def _scan_pages(bits, soft):
     Returns one dict per page: addr, func, text, pos (bit index of the address
     codeword -- used to de-duplicate the same physical page across windows),
     end (bit index just past its last message codeword), nfail (codewords
-    filled in as unknown) and closed (True if an IDLE or the next address ended
-    it, False if the stream simply ran out)."""
+    filled in as unknown), closed (True if an IDLE or the next address ended
+    it, False if the stream simply ran out) and cws, the message codewords as
+    (20-bit payload or -1, quality) pairs, which vote_copies works on."""
     pages = []
     N = len(bits)
     n = 0
@@ -456,12 +563,12 @@ def _scan_pages(bits, soft):
 
     def flush(closed):
         nonlocal cur
-        if cur is not None and cur["payload"]:
-            text = _alpha_from_payloads(cur["payload"])
+        if cur is not None and cur["cws"]:
+            text = _text_from_cws(cur["cws"])
             if text:
                 pages.append(dict(addr=cur["addr"], func=cur["func"], text=text,
                                   pos=cur["pos"], end=cur["end"],
-                                  nfail=cur["nfail"], closed=closed))
+                                  nfail=cur["nfail"], closed=closed, cws=cur["cws"]))
         cur = None
 
     while n + CW_BITS <= N:
@@ -475,8 +582,8 @@ def _scan_pages(bits, soft):
                 raw = _word_at(bits, p)
                 mag = np.abs(soft[p:p + CW_BITS]) if p + CW_BITS <= len(soft) else None
                 mag32 = mag[::-1] if mag is not None and len(mag) == CW_BITS else None
-                word, ok = _decode_word(raw, mag32)
-                if not ok:
+                word, q = _decode_word_q(raw, mag32)
+                if q == Q_FAIL:
                     if cur is not None:
                         cur["pend"] += 1
                     continue
@@ -489,14 +596,13 @@ def _scan_pages(bits, soft):
                     addr18 = (word >> 13) & 0x3FFFF
                     frame = cw_idx // 2             # 0..7
                     cur = dict(addr=(addr18 << 3) | frame, func=(word >> 11) & 0x3,
-                               payload=[], pos=p, end=p + CW_BITS, nfail=0, pend=0)
+                               cws=[], pos=p, end=p + CW_BITS, nfail=0, pend=0)
                 elif cur is not None:               # message codeword
                     if cur["pend"]:
-                        cur["payload"].extend([-1] * (20 * cur["pend"]))
+                        cur["cws"].extend([(-1, Q_FAIL)] * cur["pend"])
                         cur["nfail"] += cur["pend"]
                         cur["pend"] = 0
-                    for b in range(30, 10, -1):     # bits 30..11, MSB first
-                        cur["payload"].append((word >> b) & 1)
+                    cur["cws"].append(((word >> 11) & 0xFFFFF, q))   # 20 payload bits + trust
                     cur["end"] = p + CW_BITS
             n = base + BATCH_CWS * CW_BITS
         else:
@@ -511,7 +617,7 @@ def _scan_bits(bits, soft):
 
 
 def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, detail=False,
-                    trim_bits=0):
+                    trim_bits=0, vote=True):
     """Full pipeline from complex baseband to alpha pages: channel filter ->
     FM demod -> resample to OSR/symbol -> DC-block -> phase-search + frame
     parse. Returns list of (address, function, text, sym_pos); with detail=True
@@ -521,7 +627,7 @@ def decode_baseband(x, in_rate=IN_RATE_DEFAULT, on_page=None, prefilter=True, de
     d = fm_demod(x)
     y = _decimate_to_osr(d, in_rate)
     y = _dc_block(y)
-    return decode_demod(y, on_page=on_page, detail=detail, trim_bits=trim_bits)
+    return decode_demod(y, on_page=on_page, detail=detail, trim_bits=trim_bits, vote=vote)
 
 
 class POCSAGStream:

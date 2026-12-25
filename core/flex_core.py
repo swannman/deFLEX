@@ -605,21 +605,59 @@ def slice_soft(syms, baud, levels, thr, dc):
         mag_b = np.full(len(v), 1e3)         # bit_b unused -> max reliability
     return demux_phases(bit_a, bit_b, mag_a, mag_b, baud)
 
-def decode_phases(phases, mags, chase=False):
+def decode_phases(phases, mags, chase=False, want_raw=False):
     """Deinterleave + BCH-decode the 4 phase bit-streams. mags carries per-bit
-    reliability for Chase-II soft decoding on hard failures."""
+    reliability for Chase-II soft decoding on hard failures. With want_raw the
+    interleaved bits and reliabilities of each phase are returned as a sixth
+    value, so a caller can go back and ask for a word's other candidates
+    (word_candidates)."""
     nf = nc = nch = 0
     wordsets = []
     confsets = []
+    rawsets = []
     for ph, mg in zip(phases, mags):
         if len(ph) < 256:
-            wordsets.append(None); confsets.append(None); continue
+            wordsets.append(None); confsets.append(None); rawsets.append(None); continue
         keep = (len(ph) // 256) * 256
         words, f_, c_, ch_, conf = deinterleave_decode(
             ph[:keep], mag=mg[:keep], chase=chase)
         nf += f_; nc += c_; nch += ch_
         wordsets.append(words); confsets.append(conf)
+        rawsets.append((ph[:keep], mg[:keep]))
+    if want_raw:
+        return wordsets, confsets, nf, nc, nch, rawsets
     return wordsets, confsets, nf, nc, nch
+
+
+def word_candidates(bits, mag, k, L=6, keep=4):
+    """The most likely transmitted values of dataword k of a phase, best first.
+
+    Soft decoding normally keeps one answer per word. Here we keep several:
+    flip every subset of the L least reliable bits of the received 32-bit word,
+    hard-decode each, and collect the distinct valid codewords with their soft
+    distance (sum of the reliabilities of the bits that had to change). Returns
+    [(distance, dataword)] with at most `keep` entries, in the same 21-bit
+    dataword form deinterleave_decode produces."""
+    blk, j = divmod(k, 8)
+    idx = blk * 256 + np.arange(32) * 8 + j
+    cw = 0
+    for b in bits[idx]:
+        cw = (cw << 1) | int(b)
+    m32 = np.asarray(mag[idx], dtype=float)[::-1]        # index = integer bit number
+    order = [int(x) for x in np.argsort(m32)[:L]]
+    found = {}
+    for combo in range(1 << L):
+        t = cw
+        for bi in range(L):
+            if combo >> bi & 1:
+                t ^= 1 << order[bi]
+        c, nerr = bch3121(t)
+        if nerr < 0 or c in found:
+            continue
+        diff = c ^ cw
+        found[c] = sum(m32[b] for b in range(32) if diff >> b & 1)
+    best = sorted((d, c) for c, d in found.items())[:keep]
+    return [(d, (reverse_bits32(c) & 0x001FFFFF) ^ 0x001FFFFF) for d, c in best]
 
 def deinterleave_decode(bits, mag=None, chase=False, L=4):
     """Undo FLEX's bit interleave, then BCH-decode the recovered codewords.
@@ -773,14 +811,90 @@ def alpha_header(frame, mw1, mw2, j, laddr):
     if not idx or min(idx) < 0 or max(idx) >= len(frame):
         return None
     hdr = frame[idx[0]]
-    total = 0
-    for n, k in enumerate(idx):
-        w = frame[k] & ~0x3FF if n == 0 else frame[k]
-        total += (w & 0xFF) + ((w >> 8) & 0xFF) + ((w >> 16) & 0x1F)
-    return dict(kok=((total ^ 0x3FF) & 0x3FF) == (hdr & 0x3FF),
+    return dict(kok=fragment_check([frame[k] for k in idx]),
                 cont=(hdr >> 10) & 1, frag=(hdr >> 11) & 3, msgno=(hdr >> 13) & 0x3F,
                 retrieval=(hdr >> 19) & 1, maildrop=(hdr >> 20) & 1,
                 laddr=bool(laddr), words=idx)
+
+
+def fragment_check(words, flip=0):
+    """True if a fragment's words (header first) satisfy its check field K.
+    `flip` XORs the expected K; a non-zero value gives a deliberately wrong
+    target, used to measure how often a repair search passes by chance."""
+    total = 0
+    for n, w in enumerate(words):
+        if n == 0:
+            w &= ~0x3FF
+        total += (w & 0xFF) + ((w >> 8) & 0xFF) + ((w >> 16) & 0x1F)
+    return ((total ^ 0x3FF) & 0x3FF) == ((words[0] & 0x3FF) ^ flip)
+
+
+REPAIR_TRIALS = 6         # substitutions tried per fragment; more finds few extra right answers and many wrong ones
+REPAIR_SUSPECTS = 6       # how many of the least trustworthy words are considered
+CONTROL_FLIP = 0x155      # wrong-target offset for the chance-pass control
+
+
+def repair_fragment(frame, idx, conf, raw, max_trials=REPAIR_TRIALS):
+    """Try to make a fragment that failed its check pass by swapping its least
+    trustworthy words for their runner-up decodes.
+
+    A failed check means at least one word is wrong. The likeliest culprits are
+    the words FEC had to work hardest on: uncorrectable ones (whatever we have
+    for them is noise), then soft-decoded ones, then hard-corrected ones. For
+    those words we ask word_candidates for the alternatives and try, cheapest
+    soft distance first, single substitutions and then pairs, until the check
+    passes or `max_trials` is used up. The check is only 10 bits, so every trial
+    has a 1-in-1024 chance of passing by accident; capping the trials is what
+    keeps a repair trustworthy.
+
+    Returns (words, trials, control): the repaired fragment words in `idx`
+    order (or None), how many trials were used, and whether the same search
+    would also have "succeeded" against a deliberately wrong check value (a
+    running estimate of the chance-pass rate)."""
+    bits, mag = raw
+    cur = [frame[k] for k in idx]
+    status = [conf[k][0] if 0 <= k < len(conf) else 0 for k in idx]
+    rank = {-1: 0, 3: 1, 2: 2, 1: 3}
+    suspects = sorted((n for n in range(len(idx)) if status[n] != 0),
+                      key=lambda n: (rank.get(status[n], 9), conf[idx[n]][1]))
+    failed = [n for n in suspects if status[n] < 0]
+    if not suspects or len(failed) > 2:
+        return None, 0, False
+    suspects = suspects[:max(REPAIR_SUSPECTS, len(failed))]
+    alts = {}
+    for n in suspects:
+        c = word_candidates(bits, mag, idx[n])
+        if not c:
+            if status[n] < 0:
+                return None, 0, False            # nothing to put in place of a failed word
+            continue
+        d0 = c[0][0]
+        alts[n] = [(d - d0, w) for d, w in c]
+    # Start from the best candidate for every uncorrectable word (its current
+    # value is not a codeword at all); every trial is a variation on that.
+    base = list(cur)
+    for n in failed:
+        base[n] = alts[n][0][1]
+    moves = [(pen, n, w) for n in alts for pen, w in alts[n] if w != base[n]]
+    moves.sort(key=lambda m: m[0])
+    trials = []
+    if failed:
+        trials.append((0.0, ()))
+    trials += [(pen, ((n, w),)) for pen, n, w in moves]
+    trials += [(p1 + p2, ((n1, w1), (n2, w2)))
+               for i, (p1, n1, w1) in enumerate(moves)
+               for p2, n2, w2 in moves[i + 1:] if n1 != n2]
+    trials.sort(key=lambda t: t[0])
+    fixed, used, control = None, 0, False
+    for t, (pen, subs) in enumerate(trials[:max_trials], 1):
+        words = list(base)
+        for n, w in subs:
+            words[n] = w
+        if fixed is None and fragment_check(words):
+            fixed, used = words, t
+        if fragment_check(words, CONTROL_FLIP):
+            control = True
+    return fixed, used, control
 
 
 def parse_numeric(frame, mw1, mw2, j, laddr, ptype):
@@ -805,7 +919,7 @@ def parse_numeric(frame, mw1, mw2, j, laddr, ptype):
         dw = frame[i]
     return bytes(out)
 
-def parse_frame(frame, conf=None):
+def parse_frame(frame, conf=None, raw=None):
     pages = []
 
     def pconf(indices):
@@ -880,8 +994,22 @@ def parse_frame(frame, conf=None):
         pc = pconf(idxs)
         if pc is not None and hdr is not None:
             # FEC status of exactly the fragment's own words, for tiering
-            sts = [conf[k][0] for k in hdr.pop("words") if 0 <= k < len(conf)]
+            widx = hdr.pop("words")
+            sts = [conf[k][0] for k in widx if 0 <= k < len(conf)]
             hdr["soft"] = sum(1 for x in sts if x == 3)
+            hdr["repaired"] = 0
+            if raw is not None and not hdr["kok"]:
+                fixed, used, control = repair_fragment(frame, widx, conf, raw)
+                hdr["repair_control"] = control
+                if fixed is not None:
+                    # Re-read the text and header from the repaired words.
+                    f2 = list(frame)
+                    for k, w in zip(widx, fixed):
+                        f2[k] = w
+                    body = parse_alpha(f2, mw1, mw2 - 1, j, laddr)
+                    h2 = alpha_header(f2, mw1, mw2 - 1, j, laddr)
+                    h2.pop("words")
+                    hdr.update(h2, repaired=used)
             pc.update(hdr)
         pages.append((cap, PAGE_DESC[ptype], body, pc))
         i += 1
@@ -973,6 +1101,9 @@ DEFAULT_CFG = dict(
     # instead of FEC effort + soft margin. Readability is still judged
     # separately by the printable ratio and english_score.
     kgate=True, UNVERIFIED_MIN_LEN=20,
+    # repair: when a fragment fails its check, try runner-up decodes of its
+    # least trustworthy words until it passes (repair_fragment).
+    repair=True,
 )
 
 
@@ -1064,7 +1195,7 @@ def decode_window(xb, s0, cfg):
         metric = mf_bank_mag(xb, pos16, baud, cfo=cfo, inv=cfg["inv"])
         bit_a, bit_b, mag_a, mag_b = mfbank_softbits(metric)
         phases, mags = demux_phases(bit_a, bit_b, mag_a, mag_b, baud)
-        return decode_phases(phases, mags, chase=chase)
+        return decode_phases(phases, mags, chase=chase, want_raw=True)
 
     results = []
     for f in frames:
@@ -1091,19 +1222,21 @@ def decode_window(xb, s0, cfg):
                 pos = base + np.arange(n) * spb
                 if pos[0] < 0 or pos[-1] >= len(demod) - 1:
                     continue
-                wordsets, confsets, nf, nc, _ = decode_mf(pos, f["baud"], f["levels"])
+                wordsets, confsets, nf, nc, _, _ = decode_mf(pos, f["baud"], f["levels"])
                 if best is None or nf < best[1]:
                     best = (off, nf, nc, wordsets, confsets, par, pos)
         if best is None:
             continue
         off, nf, nc, wordsets, confsets, par, bpos = best
-        wordsets, confsets, nf, nc, nch = decode_mf(
+        wordsets, confsets, nf, nc, nch, rawsets = decode_mf(
             bpos, f["baud"], f["levels"], chase=cfg["soft"])
+        if not cfg.get("repair", True):
+            rawsets = [None] * len(wordsets)
         abs16 = s0 * FS / cfg["in_rate"] + p0  # this frame's absolute 16k position
         slot = int(round(abs16 / FRAME_PERIOD))
-        for words, cf in zip(wordsets, confsets):
+        for words, cf, raw in zip(wordsets, confsets, rawsets):
             if words is not None:
-                for cap, typ, body, pc in parse_frame(words, cf):
+                for cap, typ, body, pc in parse_frame(words, cf, raw):
                     results.append((slot, typ, body, pc, cap))
     return results
 
@@ -1194,6 +1327,7 @@ class FLEXStream:
                         legacy_tier=pc.get("legacy_tier"), kok=kok,
                         frag=pc.get("frag"), cont=pc.get("cont"), msgno=pc.get("msgno"),
                         long=pc.get("laddr"), soft=pc.get("soft"), failed=pc.get("failed"),
+                        repaired=pc.get("repaired"), repair_control=pc.get("repair_control"),
                         margin=pc.get("margin"), pr=round(pr, 3), en=round(en, 3),
                         fast=bool(fast), body=body))
             if t not in ("A", "B"):

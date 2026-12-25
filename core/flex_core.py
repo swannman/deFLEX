@@ -829,8 +829,9 @@ def fragment_check(words, flip=0):
     return ((total ^ 0x3FF) & 0x3FF) == ((words[0] & 0x3FF) ^ flip)
 
 
-REPAIR_TRIALS = 6         # substitutions tried per fragment; more finds few extra right answers and many wrong ones
+REPAIR_TRIALS = 4         # substitutions tried per fragment; more finds few extra right answers and many wrong ones
 REPAIR_SUSPECTS = 6       # how many of the least trustworthy words are considered
+REPAIR_MAX_BAD = 2        # only fragments with at most this many soft-decoded or uncorrectable words
 CONTROL_FLIP = 0x155      # wrong-target offset for the chance-pass control
 
 
@@ -844,8 +845,9 @@ def repair_fragment(frame, idx, conf, raw, max_trials=REPAIR_TRIALS):
     those words we ask word_candidates for the alternatives and try, cheapest
     soft distance first, single substitutions and then pairs, until the check
     passes or `max_trials` is used up. The check is only 10 bits, so every trial
-    has a 1-in-1024 chance of passing by accident; capping the trials is what
-    keeps a repair trustworthy.
+    has a 1-in-1024 chance of passing by accident; capping the trials, and
+    refusing fragments with more than REPAIR_MAX_BAD soft-decoded or
+    uncorrectable words, is what keeps a repair trustworthy.
 
     Returns (words, trials, control): the repaired fragment words in `idx`
     order (or None), how many trials were used, and whether the same search
@@ -858,7 +860,12 @@ def repair_fragment(frame, idx, conf, raw, max_trials=REPAIR_TRIALS):
     suspects = sorted((n for n in range(len(idx)) if status[n] != 0),
                       key=lambda n: (rank.get(status[n], 9), conf[idx[n]][1]))
     failed = [n for n in suspects if status[n] < 0]
-    if not suspects or len(failed) > 2:
+    bad = sum(1 for x in status if x < 0 or x == 3)
+    # Only a fragment that is nearly right is worth repairing. One in which
+    # many words needed soft decoding is mostly noise: its true words are
+    # unlikely to be among the candidates, so the only way the check can pass
+    # is by accident -- and that would be logged as verified text.
+    if not suspects or bad > REPAIR_MAX_BAD or len(failed) > 1:
         return None, 0, False
     suspects = suspects[:max(REPAIR_SUSPECTS, len(failed))]
     alts = {}
